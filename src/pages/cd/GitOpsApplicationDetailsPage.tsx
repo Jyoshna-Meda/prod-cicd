@@ -105,6 +105,25 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
     metrics?: Record<string, unknown>;
   } | null>(null);
   const [operations, setOperations] = useState<CDOperation[]>([]);
+  const [argoHistory, setArgoHistory] = useState<
+    {
+      id: string;
+      revision: string;
+      shortRevision: string;
+      deployedAt?: string;
+      deployStartedAt?: string;
+      timeToDeploySeconds?: number | null;
+      activeForSeconds?: number | null;
+      initiatedBy: string;
+      author: string;
+      authoredAt?: string;
+      message: string;
+      gpgSignature: string;
+      source: Record<string, any>;
+      isCurrent?: boolean;
+    }[]
+  >([]);
+  const [expandedSourceId, setExpandedSourceId] = useState<string | null>(null);
   const [tabLoading, setTabLoading] = useState(false);
 
   // Selective Resource Sync
@@ -173,6 +192,35 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
     });
   }, [app?.id, app?.name, app?.targetRevision, setPageContext]);
 
+  const formatDurationShort = (secs?: number | null): string => {
+    if (secs === null || secs === undefined) return '-';
+    if (secs < 60) return `${secs}s`;
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    if (m < 60) return s ? `${m}m${s}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm ? `${h}h${rm}m` : `${h}h`;
+  };
+
+  const loadArgoHistory = useCallback(async () => {
+    if (!appId) return;
+    try {
+      const res = await cdApi.getApplicationHistory(appId);
+      const items = res.items || [];
+      setArgoHistory(items);
+      if (items.length > 0) {
+        setSelectedHistoryId((prev) => prev || items[Math.min(1, items.length - 1)].id);
+      }
+    } catch {
+      // keep existing
+    }
+  }, [appId]);
+
+  useEffect(() => {
+    void loadArgoHistory();
+  }, [loadArgoHistory, app?.syncStatus, app?.currentRevision, app?.lastRefreshedAt]);
+
   const loadLiveTree = useCallback(async () => {
     if (!appId) return;
     setTabLoading(true);
@@ -227,10 +275,11 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
         .finally(() => setTabLoading(false));
     } else if (activeTab === 'history') {
       setTabLoading(true);
-      cdApi
-        .listApplicationOperations(appId)
-        .then((r) => setOperations(r || []))
-        .catch(() => setOperations([]))
+      Promise.all([
+        cdApi.listApplicationOperations(appId).catch(() => []),
+        loadArgoHistory(),
+      ])
+        .then(([ops]) => setOperations(ops || []))
         .finally(() => setTabLoading(false));
     } else if (activeTab === 'logs') {
       void loadLiveTree();
@@ -485,12 +534,18 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
   const handleRollback = async () => {
     if (!app) return;
     setRollbackBusy(true);
+    const chosen = argoHistory.find((h) => h.id === selectedHistoryId);
+    const repoUrl = app.sources?.[0]?.repoUrl;
+    const matchedRepo = gitops.repositories.find((r) => r.url === repoUrl);
     try {
       await cdApi.rollbackApplication(app.id, {
         revisionId: selectedHistoryId || undefined,
+        targetRevision: rollbackMode === 'GitRevert' ? chosen?.revision : undefined,
+        gitRepoId: rollbackMode === 'GitRevert' ? matchedRepo?.id : undefined,
         pauseAutoSync: rollbackPauseAutoSync,
         mode: rollbackMode,
       });
+      await loadArgoHistory();
       addToast({
         type: 'success',
         title: 'Rollback Executed',
@@ -860,7 +915,7 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
             { id: 'diff', label: 'Diff' },
             { id: 'metrics', label: 'Metrics' },
             ...(rolloutNodes.length > 0 ? [{ id: 'rollouts', label: `Rollouts (${rolloutNodes.length})` }] : []),
-            { id: 'history', label: `Operations & History (${operations.length || app.history.length})` },
+            { id: 'history', label: `Operations & History (${argoHistory.length || operations.length || app.history.length})` },
             { id: 'config', label: 'Config' },
           ].map((tab) => (
             <button
@@ -992,81 +1047,130 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
               )}
             </div>
 
-            <div className="rounded-lg border border-[#CBD5E1] bg-white overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-[#CBD5E1] bg-white text-[#64748B]">
-                    <th className="px-3 py-2.5 w-8"></th>
-                    <th className="px-4 py-2.5 font-medium">Kind</th>
-                    <th className="px-4 py-2.5 font-medium">Name</th>
-                    <th className="px-4 py-2.5 font-medium">Namespace</th>
-                    <th className="px-4 py-2.5 font-medium">Health</th>
-                    <th className="px-4 py-2.5 font-medium">Sync</th>
-                    <th className="px-4 py-2.5 font-medium text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#DCE4EC]">
-                  {activeResourcesList.map((r) => (
-                    <tr key={r.id} className="hover:bg-[#EDF2F7]">
-                      <td className="px-3 py-2.5">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(selectedResources[r.id])}
-                          onChange={() =>
-                            setSelectedResources((prev) => ({ ...prev, [r.id]: !prev[r.id] }))
-                          }
-                        />
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-[#0C3346]">{r.kind}</td>
-                      <td className="px-4 py-2.5 font-semibold text-[#0C3346]">{r.name}</td>
-                      <td className="px-4 py-2.5 font-mono text-[#475569]">{r.namespace}</td>
-                      <td className="px-4 py-2.5">
-                        <HealthStatusIndicator status={r.healthStatus} />
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <SyncStatusIndicator status={r.syncStatus} />
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        {r.kind === 'Pod' ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-[#0C3346]">
+                  Argo CD Deployment History &amp; Rollback ({argoHistory.length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => void loadArgoHistory()}
+                  className="px-3 py-1 rounded border border-[#CBD5E1] bg-white text-xs text-[#0C3346] hover:bg-[#F8FAFC] cursor-pointer"
+                >
+                  Refresh History
+                </button>
+              </div>
+              {argoHistory.length === 0 && (
+                <div className="rounded-lg border border-[#CBD5E1] bg-white p-6 text-xs text-[#64748B]">
+                  No synced revision history reported by Argo CD yet.
+                </div>
+              )}
+              {argoHistory.map((h) => {
+                const srcUrl = h.source?.repoURL || app.sources?.[0]?.repoUrl || '-';
+                const commitBase = srcUrl.replace(/\.git$/, '');
+                const commitUrl = commitBase.startsWith('http') && h.revision ? `${commitBase}/commit/${h.revision}` : null;
+                const isExpanded = expandedSourceId === h.id;
+                return (
+                  <div
+                    key={h.id}
+                    className="rounded-lg border border-[#CBD5E1] bg-white shadow-sm overflow-hidden text-xs"
+                  >
+                    <div className="grid grid-cols-1 md:grid-cols-12">
+                      <div className="md:col-span-4 bg-[#F8FAFC] border-b md:border-b-0 md:border-r border-[#E2E8F0] p-4 space-y-3 text-[#475569]">
+                        <div>
+                          <div className="font-semibold text-[#0C3346] flex items-center gap-1.5">
+                            <span>Deployed At:</span>
+                            {h.isCurrent && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">
+                                Active
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[#0F2433]">
+                            {h.deployedAt ? `${formatRelativeTime(h.deployedAt)} (${formatTimestamp(h.deployedAt)})` : '-'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-semibold text-[#0C3346]">Time to deploy:</div>
+                          <div className="mt-0.5 text-[#0F2433]">{formatDurationShort(h.timeToDeploySeconds)}</div>
+                        </div>
+                        <div>
+                          <div className="font-semibold text-[#0C3346]">Initiated by:</div>
+                          <div className="mt-0.5 text-[#0F2433]">{h.initiatedBy}</div>
+                        </div>
+                        <div>
+                          <div className="font-semibold text-[#0C3346]">Active for:</div>
+                          <div className="mt-0.5 text-[#0F2433]">{formatDurationShort(h.activeForSeconds)}</div>
+                        </div>
+                      </div>
+
+                      <div className="md:col-span-8 p-4 space-y-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="grid grid-cols-[120px_1fr] gap-y-2 gap-x-3 flex-1">
+                            <div className="text-[#64748B]">Revision:</div>
+                            <div className="font-mono">
+                              {commitUrl ? (
+                                <a
+                                  href={commitUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-sky-600 hover:underline font-semibold"
+                                >
+                                  {h.shortRevision}
+                                </a>
+                              ) : (
+                                <span className="text-[#0C3346] font-semibold">{h.shortRevision}</span>
+                              )}
+                            </div>
+
+                            <div className="text-[#64748B]">Authored by:</div>
+                            <div className="space-y-0.5 text-[#0F2433]">
+                              <div className="font-medium">{h.author}</div>
+                              {h.authoredAt && (
+                                <div className="text-[11px] text-[#64748B]">
+                                  {formatRelativeTime(h.authoredAt)} ({formatTimestamp(h.authoredAt)})
+                                </div>
+                              )}
+                              <div className="text-[#0C3346]">{h.message}</div>
+                            </div>
+
+                            <div className="text-[#64748B]">GPG signature:</div>
+                            <div className="text-[#0F2433]">{h.gpgSignature}</div>
+                          </div>
+
                           <button
                             type="button"
                             onClick={() => {
-                              setSelectedPod(r.name);
-                              setActiveTab('logs');
+                              setSelectedHistoryId(h.id);
+                              setRollbackModalOpen(true);
                             }}
-                            className="text-[#0C3346] hover:underline cursor-pointer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-medium text-[11px] cursor-pointer shrink-0"
                           >
-                            Logs
+                            <History className="w-3.5 h-3.5" />
+                            <span>Rollback</span>
                           </button>
-                        ) : r.kind === 'Rollout' ? (
+                        </div>
+
+                        <div className="rounded-md border border-[#E2E8F0] bg-[#FFFFFF]">
                           <button
                             type="button"
-                            onClick={() => setActiveTab('rollouts')}
-                            className="text-[#0C3346] hover:underline cursor-pointer"
+                            onClick={() => setExpandedSourceId(isExpanded ? null : h.id)}
+                            className="w-full px-4 py-2.5 text-center hover:bg-[#F8FAFC] cursor-pointer"
                           >
-                            Controls
+                            <div className="text-sky-600 font-medium">Source Parameters</div>
+                            <div className="text-[11px] text-[#64748B] truncate">URL: {srcUrl}</div>
                           </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('diff')}
-                            className="text-[#0C3346] hover:underline cursor-pointer"
-                          >
-                            Inspect Diff
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  {activeResourcesList.length === 0 && (
-                    <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-[#64748B]">
-                        No managed resources returned by Argo CD yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
+                          {isExpanded && (
+                            <pre className="border-t border-[#E2E8F0] bg-[#F8FAFC] p-3 text-[11px] font-mono text-[#0C3346] overflow-x-auto">
+                              {JSON.stringify(h.source, null, 2)}
+                            </pre>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1811,12 +1915,12 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
                 onChange={(e) => setSelectedHistoryId(e.target.value)}
                 className="w-full rounded border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-[#0C3346]"
               >
-                {app.history.map((h) => (
+                {argoHistory.map((h) => (
                   <option key={h.id} value={h.id}>
-                    {h.shortRevision} — {h.message} ({formatRelativeTime(h.deployedAt)})
+                    #{h.id} · {h.shortRevision} — {h.message} ({h.deployedAt ? formatRelativeTime(h.deployedAt) : '-'})
                   </option>
                 ))}
-                {app.history.length === 0 && <option value="0">Revision 0 (Previous)</option>}
+                {argoHistory.length === 0 && <option value="0">No Argo CD history found</option>}
               </select>
             </div>
 

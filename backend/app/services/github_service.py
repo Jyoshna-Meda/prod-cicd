@@ -370,34 +370,60 @@ def commit_jenkinsfile_or_open_pr(
     encoded_b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
 
     if not protected:
-        payload: Dict[str, Any] = {
-            "message": commit_message,
-            "content": encoded_b64,
-            "branch": branch,
-        }
-        if existing_sha:
-            payload["sha"] = existing_sha
-
         with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
-            resp = client.put(
-                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{quote(clean_path, safe='/')}",
-                headers=_github_headers(token),
-                json=payload,
-            )
-            if resp.status_code in (403, 409, 422) and use_pr_if_protected:
-                # Protected or rule-restricted push; fall back to PR branch creation
-                protected = True
-            elif resp.status_code >= 400:
-                _raise_github_error(resp, f"put_contents({clean_path}@{branch})")
-            else:
-                res_data = resp.json()
-                commit_sha = (res_data.get("commit") or {}).get("sha")
-                return {
-                    "mode": "direct",
-                    "commit_sha": commit_sha,
-                    "pr_url": None,
-                    "file_sha": (res_data.get("content") or {}).get("sha"),
+            for attempt in range(3):
+                payload: Dict[str, Any] = {
+                    "message": commit_message,
+                    "content": encoded_b64,
+                    "branch": branch,
                 }
+                if existing_sha:
+                    payload["sha"] = existing_sha
+
+                resp = client.put(
+                    f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{quote(clean_path, safe='/')}",
+                    headers=_github_headers(token),
+                    json=payload,
+                )
+                if resp.status_code < 400:
+                    res_data = resp.json()
+                    commit_sha = (res_data.get("commit") or {}).get("sha")
+                    return {
+                        "mode": "direct",
+                        "commit_sha": commit_sha,
+                        "pr_url": None,
+                        "file_sha": (res_data.get("content") or {}).get("sha"),
+                    }
+
+                resp_text = (resp.text or "").lower()
+                is_sha_mismatch = (
+                    resp.status_code == 409 and "does not match" in resp_text
+                ) or (
+                    resp.status_code == 422 and '"sha"' in resp_text and "supplied" in resp_text
+                )
+                if is_sha_mismatch and attempt < 2:
+                    existing_sha = get_file_sha_if_exists(token, owner, repo, clean_path, branch)
+                    if existing_sha and not overwrite:
+                        return {
+                            "mode": "conflict",
+                            "existing_sha": existing_sha,
+                            "commit_sha": None,
+                            "pr_url": None,
+                        }
+                    continue
+
+                is_rule_or_protection = resp.status_code == 403 or (
+                    resp.status_code in (409, 422)
+                    and any(
+                        kw in resp_text
+                        for kw in ("protected", "rule", "pull request", "status check")
+                    )
+                )
+                if is_rule_or_protection and use_pr_if_protected:
+                    protected = True
+                    break
+
+                _raise_github_error(resp, f"put_contents({clean_path}@{branch})")
 
     if not use_pr_if_protected:
         raise HTTPException(
@@ -405,7 +431,7 @@ def commit_jenkinsfile_or_open_pr(
             detail=f"Branch '{branch}' is protected and PR fallback is disabled.",
         )
 
-    # Create PR branch from base branch HEAD
+    # Create PR branch from base branch HEAD and resolve file SHA directly from pr_branch
     with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
         ref_resp = client.get(
             f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/ref/heads/{quote(branch, safe='')}",
@@ -424,42 +450,53 @@ def commit_jenkinsfile_or_open_pr(
         if create_ref_resp.status_code >= 400:
             _raise_github_error(create_ref_resp, f"create_ref({pr_branch})")
 
-        pr_payload: Dict[str, Any] = {
-            "message": commit_message,
-            "content": encoded_b64,
-            "branch": pr_branch,
-        }
-        if existing_sha:
-            pr_payload["sha"] = existing_sha
+        try:
+            pr_existing_sha = get_file_sha_if_exists(token, owner, repo, clean_path, pr_branch)
+            pr_payload: Dict[str, Any] = {
+                "message": commit_message,
+                "content": encoded_b64,
+                "branch": pr_branch,
+            }
+            if pr_existing_sha:
+                pr_payload["sha"] = pr_existing_sha
 
-        put_resp = client.put(
-            f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{quote(clean_path, safe='/')}",
-            headers=_github_headers(token),
-            json=pr_payload,
-        )
-        if put_resp.status_code >= 400:
-            _raise_github_error(put_resp, f"put_contents_pr({clean_path}@{pr_branch})")
-        commit_sha = (put_resp.json().get("commit") or {}).get("sha")
+            put_resp = client.put(
+                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{quote(clean_path, safe='/')}",
+                headers=_github_headers(token),
+                json=pr_payload,
+            )
+            if put_resp.status_code >= 400:
+                _raise_github_error(put_resp, f"put_contents_pr({clean_path}@{pr_branch})")
+            commit_sha = (put_resp.json().get("commit") or {}).get("sha")
 
-        pr_resp = client.post(
-            f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls",
-            headers=_github_headers(token),
-            json={
-                "title": f"ci: add {clean_path} for {branch}",
-                "body": f"Automated CI/CD onboarding Pull Request adding `{clean_path}` for branch `{branch}`.",
-                "head": pr_branch,
-                "base": branch,
-            },
-        )
-        if pr_resp.status_code >= 400:
-            _raise_github_error(pr_resp, f"create_pr({pr_branch}->{branch})")
-        pr_data = pr_resp.json()
-        return {
-            "mode": "pr",
-            "commit_sha": commit_sha,
-            "pr_url": pr_data.get("html_url"),
-            "pr_branch": pr_branch,
-        }
+            pr_resp = client.post(
+                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls",
+                headers=_github_headers(token),
+                json={
+                    "title": f"ci: add {clean_path} for {branch}",
+                    "body": f"Automated CI/CD onboarding Pull Request adding `{clean_path}` for branch `{branch}`.",
+                    "head": pr_branch,
+                    "base": branch,
+                },
+            )
+            if pr_resp.status_code >= 400:
+                _raise_github_error(pr_resp, f"create_pr({pr_branch}->{branch})")
+            pr_data = pr_resp.json()
+            return {
+                "mode": "pr",
+                "commit_sha": commit_sha,
+                "pr_url": pr_data.get("html_url"),
+                "pr_branch": pr_branch,
+            }
+        except Exception:
+            try:
+                client.delete(
+                    f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/refs/heads/{quote(pr_branch, safe='/')}",
+                    headers=_github_headers(token),
+                )
+            except Exception:
+                pass
+            raise
 
 
 def register_or_ensure_webhook(

@@ -357,6 +357,20 @@ export const cdApi = {
       onError
     );
   },
+  streamApplicationEvents(
+    onEvent: (payload: {
+      type: string;
+      applicationId?: string;
+      name?: string;
+      healthStatus?: string;
+      syncStatus?: string;
+      currentRevision?: string;
+      lastRefreshedAt?: string;
+    }) => void,
+    onError?: (err: Error) => void
+  ): () => void {
+    return streamSseEvents('/api/cd/applications/stream', onEvent, onError);
+  },
   getApplicationEvents(appId: string): Promise<{ items: any[] }> {
     return apiRequest(`/api/cd/applications/${appId}/events`);
   },
@@ -382,6 +396,26 @@ export const cdApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  getApplicationHistory(appId: string): Promise<{
+    items: {
+      id: string;
+      revision: string;
+      shortRevision: string;
+      deployedAt?: string;
+      deployStartedAt?: string;
+      timeToDeploySeconds?: number | null;
+      activeForSeconds?: number | null;
+      initiatedBy: string;
+      author: string;
+      authoredAt?: string;
+      message: string;
+      gpgSignature: string;
+      source: Record<string, any>;
+      isCurrent?: boolean;
+    }[];
+  }> {
+    return apiRequest(`/api/cd/applications/${appId}/history`);
   },
   listApplicationOperations(appId: string): Promise<CDOperation[]> {
     return apiRequest<CDOperation[]>(`/api/cd/applications/${appId}/operations`);

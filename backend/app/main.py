@@ -75,22 +75,32 @@ def _extract_request_host(request: Request) -> str:
     return raw.split(":")[0]
 
 
-@app.middleware("http")
-async def restrict_public_approval_host_middleware(request: Request, call_next):
-    cur_settings = get_settings()
-    public_host = cur_settings.approval_public_host
-    if public_host and public_host not in cur_settings.internal_app_hosts:
-        req_host = _extract_request_host(request)
-        if req_host == public_host and request.method != "OPTIONS":
-            normalized_path = request.url.path.rstrip("/") or "/"
-            if (request.method.upper(), normalized_path) not in _PUBLIC_APPROVAL_ALLOWED_ROUTES:
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "detail": "Access via public approval endpoint is restricted to approval review routes."
-                    },
-                )
-    return await call_next(request)
+class RestrictPublicApprovalHostMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            cur_settings = get_settings()
+            public_host = cur_settings.approval_public_host
+            if public_host and public_host not in cur_settings.internal_app_hosts:
+                request = Request(scope)
+                req_host = _extract_request_host(request)
+                if req_host == public_host and request.method != "OPTIONS":
+                    normalized_path = request.url.path.rstrip("/") or "/"
+                    if (request.method.upper(), normalized_path) not in _PUBLIC_APPROVAL_ALLOWED_ROUTES:
+                        resp = JSONResponse(
+                            status_code=403,
+                            content={
+                                "detail": "Access via public approval endpoint is restricted to approval review routes."
+                            },
+                        )
+                        await resp(scope, receive, send)
+                        return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(RestrictPublicApprovalHostMiddleware)
 
 app.include_router(auth.router)
 app.include_router(subscriptions.router)
@@ -143,3 +153,17 @@ def _ensure_artifact_tables() -> None:
 @app.get("/api/health")
 def health():
     return {"status": "ok", "service": settings.APP_NAME}
+
+
+@app.on_event("startup")
+async def _start_argocd_watcher() -> None:
+    import asyncio
+    from app.services.argocd_watcher import argocd_watcher_supervisor
+    app.state.argocd_watcher_task = asyncio.create_task(argocd_watcher_supervisor())
+
+
+@app.on_event("shutdown")
+async def _stop_argocd_watcher() -> None:
+    task = getattr(app.state, "argocd_watcher_task", None)
+    if task:
+        task.cancel()

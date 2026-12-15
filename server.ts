@@ -1712,6 +1712,12 @@ async function createApp() {
   const configuredBackend = (process.env.BACKEND_URL || '').trim().replace(/\/+$/, '');
   if (configuredBackend) {
     app.use('/api', async (req: Request, res: Response) => {
+      const ac = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          ac.abort();
+        }
+      });
       try {
         const target = `${configuredBackend}${req.originalUrl}`;
         const headers = new Headers();
@@ -1736,6 +1742,7 @@ async function createApp() {
           method: req.method,
           headers,
           body: chunks.length ? Buffer.concat(chunks) : undefined,
+          signal: ac.signal,
         });
         res.status(upstream.status);
         upstream.headers.forEach((value, key) => {
@@ -1743,6 +1750,7 @@ async function createApp() {
             res.setHeader(key, value);
           }
         });
+        res.flushHeaders?.();
         if (!upstream.body) {
           res.end();
           return;
@@ -1750,14 +1758,22 @@ async function createApp() {
         const reader = upstream.body.getReader();
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
-          res.write(value);
+          if (done || res.writableEnded || res.destroyed) break;
+          if (value) res.write(value);
         }
-        res.end();
+        if (!res.writableEnded) res.end();
       } catch (err: any) {
-        res.status(502).json({
-          detail: `Failed to connect to external FastAPI backend at ${configuredBackend}: ${err?.message || 'Connection failed'}`,
-        });
+        if (ac.signal.aborted || err?.name === 'AbortError') {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (!res.headersSent) {
+          res.status(502).json({
+            detail: `Failed to connect to external FastAPI backend at ${configuredBackend}: ${err?.message || 'Connection failed'}`,
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
       }
     });
   } else {

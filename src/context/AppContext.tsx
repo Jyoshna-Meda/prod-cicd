@@ -1198,29 +1198,83 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const savePipelineAsTemplate = useCallback(
     (pipeline: Pipeline, category: PipelineTemplate['category']) => {
+      const branchConfigs = pipeline.multibranchConfig?.branchConfigs || {};
+      const fallbackBranch =
+        pipeline.multibranchConfig?.selectedBranches?.[0] ||
+        Object.keys(branchConfigs)[0] ||
+        '';
+      const rawStages =
+        pipeline.stages && pipeline.stages.length > 0
+          ? pipeline.stages
+          : fallbackBranch && branchConfigs[fallbackBranch]?.stages
+          ? branchConfigs[fallbackBranch].stages
+          : [];
+      const sanitizedStages = sanitizeStagesForTemplate(rawStages);
+      const baseTemplate = createEmptyStageTemplate({
+        name: `${pipeline.name} Template`,
+        description:
+          pipeline.description || `Reusable template derived from ${pipeline.name}.`,
+        applicationType: pipeline.applicationType || 'WebApplication',
+        infraProvider:
+          pipeline.infraProvider || pipeline.multibranchConfig?.infraProvider,
+        stages: sanitizedStages,
+      });
+      const clonedStages = cloneStagesForImport(baseTemplate);
+      const stageTemplate: StageTemplate = {
+        ...baseTemplate,
+        stages: clonedStages,
+      };
       const template: PipelineTemplate = {
         id: createId('tpl'),
-        name: `${pipeline.name} Template`,
+        name: stageTemplate.name,
         identifier: slugifyIdentifier(`${pipeline.name}_tpl`),
         category,
-        description: pipeline.description || `Reusable template derived from ${pipeline.name}.`,
+        description: stageTemplate.description,
         version: '1.0.0',
         usageCount: 0,
         isBuiltIn: false,
-        stages: JSON.parse(JSON.stringify(pipeline.stages)),
-        variables: JSON.parse(JSON.stringify(pipeline.variables)),
+        stages: JSON.parse(JSON.stringify(clonedStages)),
+        variables: JSON.parse(JSON.stringify(pipeline.variables || [])),
       };
       setState((prev) => ({
         ...prev,
         templates: [template, ...prev.templates],
+        stageTemplates: [stageTemplate, ...(prev.stageTemplates || [])],
       }));
+      apiRequest<StageTemplate>('/api/stage-templates', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: stageTemplate.name,
+          identifier: stageTemplate.identifier,
+          description: stageTemplate.description,
+          application_type: stageTemplate.applicationType || 'WebApplication',
+          infra_provider: stageTemplate.infraProvider || null,
+          stages: stageTemplate.stages,
+        }),
+      })
+        .then((apiSaved) => {
+          setState((prev) => ({
+            ...prev,
+            stageTemplates: (prev.stageTemplates || []).map((t) =>
+              t.id === stageTemplate.id ? apiSaved : t
+            ),
+          }));
+        })
+        .catch((err: any) => {
+          addToast({
+            type: 'error',
+            title: 'Stage Template Sync Failed',
+            description: err?.message || 'Unable to save template to PostgreSQL.',
+          });
+        });
+      logActivity('saved stage template', stageTemplate.name, 'Template');
       addToast({
         type: 'success',
         title: 'Template Saved',
-        description: `${template.name} is now available in Templates.`,
+        description: `${stageTemplate.name} (${clonedStages.length} stage${clonedStages.length === 1 ? '' : 's'}) saved to Stage Template Library.`,
       });
     },
-    [addToast]
+    [addToast, logActivity]
   );
 
   const createStageTemplate = useCallback(

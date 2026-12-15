@@ -314,6 +314,22 @@ class ArgoCdClient:
         )
         return resp.json() if resp.text else {"terminated": True}
 
+    def get_revision_metadata(self, app_name: str, revision: str) -> Dict[str, Any]:
+        if not revision:
+            return {}
+        try:
+            resp = self._request_with_get_retries(
+                "GET",
+                f"/api/v1/applications/{quote(app_name, safe='')}/revisions/{quote(revision, safe='')}/metadata",
+                allow_404=True,
+                action=f"revision_metadata({app_name},{revision})",
+            )
+            if resp.status_code == 404:
+                return {}
+            return resp.json() if resp.text else {}
+        except Exception:
+            return {}
+
     def rollback_application(self, app_name: str, revision_id: int) -> Dict[str, Any]:
         resp = self._request_with_get_retries(
             "POST",
@@ -452,6 +468,24 @@ class ArgoCdClient:
                         continue
                     # Argo CD returns JSON lines {"result": {"content": "...", "timeStamp": "..."}}
                     yield line
+
+    async def watch_applications(self, project: Optional[str] = None):
+        params: Dict[str, Any] = {}
+        if project:
+            params["projects"] = project
+        url = f"{self.base_url}/api/v1/stream/applications"
+        async with httpx.AsyncClient(timeout=None, verify=self.verify) as client:
+            async with client.stream("GET", url, headers=self.headers, params=params) as resp:
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    raise RuntimeError(f"ArgoCD watch failed ({resp.status_code}): {body[:300]}")
+                async for line in resp.aiter_lines():
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    result = data.get("result") or data
+                    if isinstance(result, dict) and result.get("application"):
+                        yield result.get("type", "MODIFIED"), result["application"]
 
     def get_events(self, app_name: str) -> Dict[str, Any]:
         resp = self._request_with_get_retries(

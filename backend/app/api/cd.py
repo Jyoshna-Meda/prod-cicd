@@ -1289,6 +1289,46 @@ def delete_cd_environment(
 # 5. Applications, Operations, Logs, Diff, Manifests, Metrics, Rollouts
 # ---------------------------------------------------------------------------
 
+@router.get("/applications/stream")
+async def stream_cd_application_events(
+    request: Request,
+    sub: Subscription = Depends(require_active_subscription),
+):
+    import redis.asyncio as aioredis
+    from app.services.argocd_events import channel_for_subscription
+
+    redis_url = get_settings().REDIS_URL
+
+    async def _event_gen():
+        r = aioredis.from_url(redis_url, decode_responses=True)
+        pubsub = r.pubsub()
+        await pubsub.subscribe(channel_for_subscription(sub.id))
+        try:
+            yield f"data: {json.dumps({'type': 'connected'})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=5.0)
+                if msg and msg.get("data"):
+                    yield f"data: {msg['data']}\n\n"
+                else:
+                    yield ": keepalive\n\n"
+        finally:
+            try:
+                await pubsub.unsubscribe(channel_for_subscription(sub.id))
+                await pubsub.close()
+                close_fn = getattr(r, "aclose", r.close)
+                await close_fn()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.get("/applications")
 def list_cd_applications(
     projectId: Optional[str] = Query(None),
@@ -2047,6 +2087,77 @@ def rollout_action(
     add_audit_log(db, sub.id, user.id, user.username, "Rollout", f"Executed '{req.actionName}' on Rollout '{req.resourceName}'", a.name, project_id=a.project_id)
     db.commit()
     return {"status": "ok", "action": req.actionName, "result": res}
+
+
+def _parse_iso_dt(val: Optional[str]) -> Optional[datetime]:
+    if not val:
+        return None
+    try:
+        return datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+@router.get("/applications/{app_id}/history")
+def get_cd_application_history(
+    app_id: str,
+    sub: Subscription = Depends(require_active_subscription),
+    db: Session = Depends(get_db),
+):
+    a = _cd_get_app(db, sub.id, app_id)
+    argo_client, _ = get_tenant_argocd_client(db, sub.id)
+    live = argo_client.get_application(a.name)
+    raw_history = ((live.get("status") or {}).get("history")) or []
+    now = datetime.now(timezone.utc)
+
+    items = []
+    total = len(raw_history)
+    for idx, entry in enumerate(raw_history):
+        rev = str(entry.get("revision") or "")
+        deployed_dt = _parse_iso_dt(entry.get("deployedAt"))
+        started_dt = _parse_iso_dt(entry.get("deployStartedAt"))
+        next_deployed_dt = _parse_iso_dt(raw_history[idx + 1].get("deployedAt")) if idx + 1 < total else now
+
+        time_to_deploy = (
+            max(0, int((deployed_dt - started_dt).total_seconds()))
+            if deployed_dt and started_dt
+            else None
+        )
+        active_for = (
+            max(0, int((next_deployed_dt - deployed_dt).total_seconds()))
+            if deployed_dt and next_deployed_dt
+            else None
+        )
+
+        init = entry.get("initiatedBy") or {}
+        if isinstance(init, dict):
+            initiated_by = "automated sync policy" if init.get("automated") else (init.get("username") or "manual")
+        else:
+            initiated_by = str(init or "manual")
+
+        meta = argo_client.get_revision_metadata(a.name, rev) if idx >= max(0, total - 15) else {}
+        sig_info = meta.get("signatureInfo")
+        items.append(
+            {
+                "id": str(entry.get("id") if entry.get("id") is not None else idx),
+                "revision": rev,
+                "shortRevision": rev[:7] if rev else "HEAD",
+                "deployedAt": entry.get("deployedAt"),
+                "deployStartedAt": entry.get("deployStartedAt"),
+                "timeToDeploySeconds": time_to_deploy,
+                "activeForSeconds": active_for,
+                "initiatedBy": initiated_by,
+                "author": meta.get("author") or "-",
+                "authoredAt": meta.get("date"),
+                "message": meta.get("message") or "-",
+                "gpgSignature": sig_info if sig_info else "-",
+                "source": entry.get("source") or (entry.get("sources") or [{}])[0] or {},
+                "isCurrent": idx == total - 1,
+            }
+        )
+
+    items.reverse()
+    return {"items": items}
 
 
 @router.get("/applications/{app_id}/operations")

@@ -1125,7 +1125,15 @@ export const PipelineStudioPage: React.FC = () => {
                     onClick={() => {
                       setMoreMenuOpen(false);
                       savePipelineAsTemplate(
-                        draft,
+                        {
+                          ...draft,
+                          stages: activeStages,
+                          description:
+                            draft.description ||
+                            `Reusable template derived from ${draft.name}${
+                              activeBranch ? ` (${activeBranch})` : ''
+                            }.`,
+                        },
                         draft.pipelineType === 'CI'
                           ? 'CI'
                           : draft.pipelineType === 'CD'

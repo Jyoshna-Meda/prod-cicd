@@ -244,6 +244,51 @@ export const GitOpsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     void refreshGitOpsData();
   }, [refreshGitOpsData]);
 
+  useEffect(() => {
+    const isApprovalReview =
+      typeof window !== 'undefined' && window.location.pathname.startsWith('/approvals/review');
+    if (!hasActiveSubscription || !user || isApprovalReview) return;
+
+    let stopStream: (() => void) | null = null;
+    let reconnectTimer: number | null = null;
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed) return;
+      stopStream = cdApi.streamApplicationEvents(
+        (evt) => {
+          if (evt.type !== 'app_status' || !evt.applicationId) return;
+          setGitops((prev) => ({
+            ...prev,
+            applications: prev.applications.map((a) =>
+              a.id === evt.applicationId
+                ? {
+                    ...a,
+                    healthStatus: (evt.healthStatus as GitOpsApplication['healthStatus']) || a.healthStatus,
+                    syncStatus: (evt.syncStatus as GitOpsApplication['syncStatus']) || a.syncStatus,
+                    currentRevision: evt.currentRevision || a.currentRevision,
+                    lastRefreshedAt: evt.lastRefreshedAt || a.lastRefreshedAt,
+                  }
+                : a
+            ),
+          }));
+        },
+        () => {
+          if (!disposed) {
+            reconnectTimer = window.setTimeout(connect, 3000);
+          }
+        }
+      );
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      stopStream?.();
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+    };
+  }, [hasActiveSubscription, user]);
+
   const recordBlockedSecurityAudit = useCallback(
     (action: string, target: string, details: string, projectId?: string) => {
       const entry = makeAudit('Security', action, target, details, 'Blocked', projectId);
