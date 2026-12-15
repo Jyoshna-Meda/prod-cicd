@@ -482,7 +482,7 @@ export const STEP_CATALOG: StepCatalogEntry[] = [
       packageJsonPath: 'package.json',
       publishRegistry: '',
       repoCredentialsRef: '<+secrets.getValue("nexus-credentials")>',
-      buildCommand: 'npm publish',
+      buildCommand: '',
       workingDirectory: '.',
       timeout: '8m',
     },

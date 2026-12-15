@@ -26,6 +26,7 @@ import { generateStepCommandPreview, getInlineCommand } from '../utils/commandGe
 import { instantiateStagesFromTemplateFolder } from '../data/stageTemplates';
 import { applyInfraDefaultsToStep } from '../data/stepCatalog';
 import { buildTerraformPlanCommand } from '../utils/terraformVars';
+import { resolveNexusRepoUrl } from '../utils/nexusUrl';
 import {
   collectCustomContainers,
   collectImagePullSecrets,
@@ -1208,6 +1209,18 @@ function renderStepGroovyLines(
             ? `if [ -f "settings.xml" ]; then MAVEN_SETTINGS="settings.xml"; else ${createTemp}; fi; ${mvnCmdWithSettings}`
             : `${createTemp}; ${mvnCmdWithSettings}`;
       }
+    } else if (step.type === 'NodePublish') {
+      const npmRepoName =
+        pub?.repositoryName && pub.repositoryName.includes('npm') ? pub.repositoryName : 'npm-internal';
+      const fallbackRegistry = resolveNexusRepoUrl(c.publishRegistry, npmRepoName, undefined, true);
+      const regMatch = finalCmd.match(/--registry(?:=|\s+)(\S+)/);
+      const npmRegistryUrl = (regMatch?.[1] || fallbackRegistry).replace(/\/+$/, '');
+      const npmAuthKey = npmRegistryUrl.replace(/^https?:\/\//, '');
+      finalCmd =
+        `{ set +x; } 2>/dev/null; NPM_RC=$(mktemp); chmod 600 "$NPM_RC"; trap 'rm -f "$NPM_RC"' EXIT; ` +
+        `NPM_AUTH=$(printf '%s:%s' "$NEXUS_USER" "$NEXUS_PASS" | base64 | tr -d '\\n'); ` +
+        `printf 'registry=%s/\\n//%s/:_auth=%s\\nalways-auth=true\\n' '${escapeGroovySingle(npmRegistryUrl)}' '${escapeGroovySingle(npmAuthKey)}' "$NPM_AUTH" > "$NPM_RC"; ` +
+        `unset NPM_AUTH; set -x; NPM_CONFIG_USERCONFIG="$NPM_RC" npm_config_userconfig="$NPM_RC" ${finalCmd}`;
     } else if (publishCmd.includes('NEXUS_NETRC')) {
       finalCmd = `NEXUS_NETRC=$(mktemp); trap 'rm -f "$NEXUS_NETRC"' EXIT; printf 'default login %s password %s\\n' "$NEXUS_USER" "$NEXUS_PASS" > "$NEXUS_NETRC"; ${publishCmd}`;
     }

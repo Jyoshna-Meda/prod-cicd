@@ -114,6 +114,18 @@ def _build_maven_settings_shell(mvn_cmd: str, repo_id: str, raw_settings: str) -
     return f"{create_temp}; {mvn_with_settings}"
 
 
+def _build_npm_publish_auth_shell(npm_cmd: str, fallback_registry: str) -> str:
+    reg_match = re.search(r"--registry(?:=|\s+)(\S+)", npm_cmd)
+    reg_url = (reg_match.group(1) if reg_match else fallback_registry).strip().rstrip("/")
+    auth_key = re.sub(r"^https?://", "", reg_url)
+    return (
+        "{ set +x; } 2>/dev/null; NPM_RC=$(mktemp); chmod 600 \"$NPM_RC\"; trap 'rm -f \"$NPM_RC\"' EXIT; "
+        "NPM_AUTH=$(printf '%s:%s' \"$NEXUS_USER\" \"$NEXUS_PASS\" | base64 | tr -d '\\n'); "
+        f"printf 'registry=%s/\\n//%s/:_auth=%s\\nalways-auth=true\\n' '{_escape_single(reg_url)}' '{_escape_single(auth_key)}' \"$NPM_AUTH\" > \"$NPM_RC\"; "
+        f"unset NPM_AUTH; set -x; NPM_CONFIG_USERCONFIG=\"$NPM_RC\" npm_config_userconfig=\"$NPM_RC\" {npm_cmd}"
+    )
+
+
 def _rewrite_email_approval_links_in_jenkinsfile(content: str, pipeline_id: str = "") -> str:
     settings = get_settings()
     approval_base = settings.approval_public_base_url
@@ -549,10 +561,16 @@ def _resolve_inline_command(
         return inline_cmds.get("NodePackageCreation") or "npm pack"
 
     if stype == "NodePublish":
-        if (c.get("buildCommand") or "").strip():
-            return (c.get("buildCommand") or "").strip()
         pkg_mgr = c.get("packageManager") or branch_cfg.get("buildTool") or "npm"
-        registry = _rewrite_placeholder_nexus_urls(str(c.get("publishRegistry") or "").strip(), nexus_base_url)
+        pub_repo = str(pub.get("repositoryName") or "").strip()
+        npm_repo = pub_repo if "npm" in pub_repo else "npm-internal"
+        registry = _resolve_nexus_repo_url(c.get("publishRegistry"), npm_repo, nexus_base_url, with_repo_suffix=True)
+        explicit_cmd = (c.get("buildCommand") or "").strip()
+        if explicit_cmd and explicit_cmd not in ("npm publish", "yarn publish"):
+            rewritten = _rewrite_placeholder_nexus_urls(explicit_cmd, nexus_base_url)
+            if not re.search(r"--registry\b", rewritten) and registry:
+                return f"{rewritten} --registry {registry}"
+            return rewritten
         return _render_template(
             tmpl,
             {
@@ -1116,6 +1134,10 @@ def _render_step_lines(
             raw_settings = (c.get("mavenSettingsXml") or "").strip()
             if not raw_settings or raw_settings in ("settings.xml", "nexus-config"):
                 raw_cmd = _build_maven_settings_shell(raw_cmd, repo_name, raw_settings)
+        elif stype == "NodePublish":
+            npm_repo = repo_name if "npm" in repo_name else "npm-internal"
+            fallback_reg = _resolve_nexus_repo_url(c.get("publishRegistry"), npm_repo, nexus_base_url, with_repo_suffix=True)
+            raw_cmd = _build_npm_publish_auth_shell(raw_cmd, fallback_reg)
         elif "NEXUS_NETRC" in raw_cmd:
             raw_cmd = (
                 "NEXUS_NETRC=$(mktemp); trap 'rm -f \"$NEXUS_NETRC\"' EXIT; "

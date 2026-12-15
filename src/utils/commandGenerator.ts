@@ -412,8 +412,20 @@ export function getInlineCommand(
       return getDefaultNodeStepCommand('NodePackageCreation', c.packageManager);
 
     case 'NodePublish': {
-      if (c.buildCommand?.trim()) return c.buildCommand.trim();
-      return getDefaultNodeStepCommand('NodePublish', c.packageManager, c.publishRegistry);
+      const npmRepoName =
+        branchArtifact?.repositoryName && branchArtifact.repositoryName.includes('npm')
+          ? branchArtifact.repositoryName
+          : 'npm-internal';
+      const effectiveRegistry = resolveNexusRepoUrl(c.publishRegistry, npmRepoName, undefined, true);
+      const rawCmd = (c.buildCommand || '').trim();
+      if (rawCmd && rawCmd !== 'npm publish' && rawCmd !== 'yarn publish') {
+        const rewritten = rewritePlaceholderNexusUrl(rawCmd);
+        if (!/--registry\b/.test(rewritten) && effectiveRegistry) {
+          return `${rewritten} --registry ${effectiveRegistry}`;
+        }
+        return rewritten;
+      }
+      return getDefaultNodeStepCommand('NodePublish', c.packageManager, effectiveRegistry);
     }
 
     // ========================

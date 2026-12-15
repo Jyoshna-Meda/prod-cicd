@@ -257,21 +257,45 @@ def nexus(api):
             eula["accepted"] = True
             api.call("POST", "/system/eula", json=eula)
     repos = ("maven-releases", "maven-snapshots")
+    all_repos = api.call("GET", "/repositories").json()
     available = {
         r["name"]
-        for r in api.call("GET", "/repositories").json()
+        for r in all_repos
         if r["format"] == "maven2" and r["type"] == "hosted"
     }
     if not set(repos) <= available:
         raise RuntimeError("Expected the two default Maven hosted repositories in Nexus.")
+    npm_available = {
+        r["name"]
+        for r in all_repos
+        if r["format"] == "npm" and r["type"] == "hosted"
+    }
+    if "npm-internal" not in npm_available:
+        api.call(
+            "POST",
+            "/repositories/npm/hosted",
+            json={
+                "name": "npm-internal",
+                "online": True,
+                "storage": {
+                    "blobStoreName": "default",
+                    "strictContentTypeValidation": True,
+                    "writePolicy": "allow",
+                },
+            },
+        )
     role = dict(
         id="ci-maven-publisher",
         name="CI Maven publisher",
-        description="Publish release and snapshot artifacts",
+        description="Publish release, snapshot, and npm artifacts",
         roles=[],
         privileges=[
             f"nx-repository-view-maven2-{repo}-{action}"
             for repo in repos
+            for action in ("browse", "read", "add", "edit")
+        ]
+        + [
+            f"nx-repository-view-npm-npm-internal-{action}"
             for action in ("browse", "read", "add", "edit")
         ],
     )

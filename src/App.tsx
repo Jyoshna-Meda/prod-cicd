@@ -48,6 +48,7 @@ import { GitOpsNotificationsPage } from './pages/cd/GitOpsNotificationsPage';
 import { GitOpsSettingsPage } from './pages/cd/GitOpsSettingsPage';
 import { GitOpsDeploymentHistoryPage } from './pages/cd/GitOpsDeploymentHistoryPage';
 import { GitOpsAuditLogsPage } from './pages/cd/GitOpsAuditLogsPage';
+import { GitOpsDependenciesPage } from './pages/cd/GitOpsDependenciesPage';
 import { AIChatPage } from './pages/ai/AIChatPage';
 import { AICodingAssistantPage } from './pages/ai/AICodingAssistantPage';
 import { AIPipelineBuilderPage } from './pages/ai/AIPipelineBuilderPage';
@@ -442,6 +443,14 @@ export default function App() {
                 element={
                   <RequireActiveSubscription>
                     <GitOpsAuditLogsPage />
+                  </RequireActiveSubscription>
+                }
+              />
+              <Route
+                path="/cd/dependencies"
+                element={
+                  <RequireActiveSubscription>
+                    <GitOpsDependenciesPage />
                   </RequireActiveSubscription>
                 }
               />
