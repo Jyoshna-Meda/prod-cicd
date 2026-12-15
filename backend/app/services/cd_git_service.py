@@ -486,6 +486,16 @@ def commit_files_to_git(
 
     with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
         headers = _github_headers(token)
+        if not branch or branch.strip().upper() == "HEAD":
+            repo_resp = client.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}", headers=headers)
+            if repo_resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Cannot resolve default branch for {owner}/{repo} (HTTP {repo_resp.status_code}).",
+                )
+            branch = str(repo_resp.json().get("default_branch") or "main")
+            if commit_mode != "PullRequest":
+                target_branch = branch
         if commit_mode == "PullRequest":
             ref_resp = client.get(
                 f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/ref/heads/{quote(branch, safe='')}",

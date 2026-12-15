@@ -14,6 +14,7 @@ from app.models.pipeline import (
     PipelineCreationTask,
     WebhookMapping,
 )
+from app.models.secret import EncryptedSecret
 from app.models.subscription import Subscription, ToolInstance
 from app.models.user import User
 from app.schemas.pipeline import (

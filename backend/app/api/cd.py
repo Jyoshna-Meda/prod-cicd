@@ -87,6 +87,7 @@ from app.services.argocd_service import (
     add_audit_log,
     get_tenant_argocd_client,
     sanitize_manifest_secrets,
+    sync_apps_status_from_argocd,
 )
 from app.services.cd_git_service import (
     commit_files_to_git,
@@ -401,6 +402,8 @@ def cd_overview(
         .limit(12)
         .all()
     )
+
+    sync_apps_status_from_argocd(db, sub.id, apps)
 
     onboarding = {
         "instanceProvisioned": bool(argo_instance_info.get("provisioned")),
@@ -859,6 +862,8 @@ def upsert_cd_cluster(
     bearer_token = req.bearerToken
     ca_cert = req.caCertificate
     tls_verify = req.tlsVerify
+    client_cert_b64 = ""
+    client_key_b64 = ""
 
     if req.kubeconfigYaml and req.connectionMethod == "Kubeconfig":
         parsed = parse_kubeconfig_yaml(req.kubeconfigYaml, selected_context=req.selectedContext)
@@ -866,10 +871,12 @@ def upsert_cd_cluster(
         bearer_token = parsed["bearer_token"] or bearer_token
         ca_cert = parsed["ca_data_b64"] or ca_cert
         tls_verify = parsed["tls_verify"]
+        client_cert_b64 = parsed.get("client_cert_b64") or ""
+        client_key_b64 = parsed.get("client_key_b64") or ""
 
-    validate_external_url(endpoint, allow_http=True, allow_private=False)
+    validate_external_url(endpoint, allow_http=True, allow_private=True)
     if req.prometheusUrl:
-        validate_external_url(req.prometheusUrl, allow_http=True, allow_private=False)
+        validate_external_url(req.prometheusUrl, allow_http=True, allow_private=True)
 
     argo_client, instance_id = get_tenant_argocd_client(db, sub.id)
     cred_ref = store_secret(
@@ -880,19 +887,27 @@ def upsert_cd_cluster(
             "bearer_token": bearer_token or "",
             "kubeconfig": req.kubeconfigYaml or "",
             "ca_cert": ca_cert or "",
+            "client_cert_b64": client_cert_b64,
+            "client_key_b64": client_key_b64,
+            "selected_context": req.selectedContext or "",
         },
         metadata={"cluster": req.name},
     )
+
+    tls_client_cfg: Dict[str, Any] = {"insecure": not tls_verify, "caData": ca_cert}
+    if client_cert_b64 and client_key_b64:
+        tls_client_cfg["certData"] = client_cert_b64
+        tls_client_cfg["keyData"] = client_key_b64
+    argo_cfg: Dict[str, Any] = {"tlsClientConfig": tls_client_cfg}
+    if bearer_token:
+        argo_cfg["bearerToken"] = bearer_token
 
     argo_cluster_payload = {
         "name": req.name,
         "server": endpoint,
         "namespaces": req.allowedNamespaces,
         "labels": req.labels,
-        "config": {
-            "bearerToken": bearer_token,
-            "tlsClientConfig": {"insecure": not tls_verify, "caData": ca_cert},
-        },
+        "config": argo_cfg,
     }
     argo_res = argo_client.register_cluster(argo_cluster_payload)
     conn_state = ((argo_res.get("info") or {}).get("connectionState") or {}).get("status") or "Connected"
@@ -900,10 +915,13 @@ def upsert_cd_cluster(
     val_checks: Dict[str, Any] = {}
     caps: Dict[str, Any] = {"prometheus_configured": bool(req.prometheusUrl)}
 
-    if validate_live and bearer_token:
+    if validate_live and (bearer_token or (client_cert_b64 and client_key_b64)):
         live_val = validate_kubernetes_cluster(
             api_endpoint=endpoint,
             bearer_token=bearer_token,
+            ca_pem=ca_cert,
+            client_cert_pem=client_cert_b64 or None,
+            client_key_pem=client_key_b64 or None,
             tls_verify=tls_verify,
             allowed_namespaces=req.allowedNamespaces,
         )
@@ -1028,13 +1046,31 @@ def validate_saved_cluster(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cluster not found.")
 
     bearer_token = None
+    ca_cert = None
+    client_cert_b64 = None
+    client_key_b64 = None
     if c.credential_reference:
         sec = retrieve_secret(db, sub.id, c.credential_reference)
         bearer_token = sec.get("bearer_token") or None
+        ca_cert = sec.get("ca_cert") or None
+        client_cert_b64 = sec.get("client_cert_b64") or None
+        client_key_b64 = sec.get("client_key_b64") or None
+        if not bearer_token and not (client_cert_b64 and client_key_b64) and sec.get("kubeconfig"):
+            try:
+                parsed_saved = parse_kubeconfig_yaml(sec["kubeconfig"], selected_context=sec.get("selected_context") or None)
+                bearer_token = parsed_saved.get("bearer_token") or None
+                ca_cert = ca_cert or parsed_saved.get("ca_data_b64") or None
+                client_cert_b64 = parsed_saved.get("client_cert_b64") or None
+                client_key_b64 = parsed_saved.get("client_key_b64") or None
+            except Exception:
+                pass
 
     res = validate_kubernetes_cluster(
         api_endpoint=c.api_endpoint,
         bearer_token=bearer_token,
+        ca_pem=ca_cert,
+        client_cert_pem=client_cert_b64,
+        client_key_pem=client_key_b64,
         tls_verify=bool((c.config_json or {}).get("tlsVerify", True)),
         allowed_namespaces=(c.config_json or {}).get("allowedNamespaces") or [],
     )
@@ -1058,19 +1094,34 @@ def get_cluster_live_details(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cluster not found.")
 
     bearer_token = None
+    ca_cert = None
+    client_cert_b64 = None
+    client_key_b64 = None
     if c.credential_reference:
         try:
             sec = retrieve_secret(db, sub.id, c.credential_reference)
             bearer_token = sec.get("bearer_token") or None
+            ca_cert = sec.get("ca_cert") or None
+            client_cert_b64 = sec.get("client_cert_b64") or None
+            client_key_b64 = sec.get("client_key_b64") or None
+            if not bearer_token and not (client_cert_b64 and client_key_b64) and sec.get("kubeconfig"):
+                parsed_saved = parse_kubeconfig_yaml(sec["kubeconfig"], selected_context=sec.get("selected_context") or None)
+                bearer_token = parsed_saved.get("bearer_token") or None
+                ca_cert = ca_cert or parsed_saved.get("ca_data_b64") or None
+                client_cert_b64 = parsed_saved.get("client_cert_b64") or None
+                client_key_b64 = parsed_saved.get("client_key_b64") or None
         except Exception:
             pass
 
     live_details: Dict[str, Any] = {"namespaces": [], "nodes": [], "storage_classes": [], "events": [], "errors": []}
-    if bearer_token:
+    if bearer_token or (client_cert_b64 and client_key_b64):
         try:
             live_details = fetch_cluster_live_details(
                 api_endpoint=c.api_endpoint,
                 bearer_token=bearer_token,
+                ca_pem=ca_cert,
+                client_cert_pem=client_cert_b64,
+                client_key_pem=client_key_b64,
                 tls_verify=bool((c.config_json or {}).get("tlsVerify", True)),
                 allowed_namespaces=(c.config_json or {}).get("allowedNamespaces") or [],
             )
@@ -1261,6 +1312,7 @@ def list_cd_applications(
     if sync:
         q = q.filter(GitOpsApplicationRecord.sync_status == sync)
     rows = q.order_by(GitOpsApplicationRecord.updated_at.desc()).all()
+    sync_apps_status_from_argocd(db, sub.id, rows)
     if search:
         s_low = search.strip().lower()
         rows = [a for a in rows if s_low in a.name.lower() or s_low in a.namespace.lower()]
@@ -1291,7 +1343,7 @@ def _build_argo_app_payload(
     else:
         primary = sources[0] if sources else {}
         spec["source"] = normalize_argo_source(primary, target_revision or "HEAD")
-    return {"metadata": {"name": name, "namespace": "argocd"}, "spec": spec}
+    return {"metadata": {"name": name}, "spec": spec}
 
 
 @router.post("/applications", status_code=status.HTTP_201_CREATED)
@@ -2331,7 +2383,7 @@ def create_cd_applicationset(
 
     repo = db.query(GitOpsRepositoryRecord).filter(GitOpsRepositoryRecord.id == req.templateRepoId, GitOpsRepositoryRecord.subscription_id == sub.id).first()
     argo_payload = {
-        "metadata": {"name": req.name, "namespace": "argocd"},
+        "metadata": {"name": req.name},
         "spec": {
             "generators": [{"list": {"elements": req.listElements}}] if req.generatorType == "List" else [{"clusters": {}}],
             "template": {

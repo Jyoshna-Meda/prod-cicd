@@ -30,7 +30,7 @@ from app.schemas.gitops import (
     GitOpsSyncRequest,
 )
 from app.security import get_current_user, require_active_subscription, validate_external_url
-from app.services.argocd_service import add_audit_log, get_tenant_argocd_client
+from app.services.argocd_service import add_audit_log, get_tenant_argocd_client, sync_apps_status_from_argocd
 from app.services.cd_manifest_service import normalize_argo_source, normalize_argo_sync_policy
 from app.services.credential_service import store_secret
 
@@ -243,7 +243,7 @@ def register_cluster(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    validate_external_url(req.apiEndpoint, allow_http=True, allow_private=False)
+    validate_external_url(req.apiEndpoint, allow_http=True, allow_private=True)
     argo_client, instance_id = get_tenant_argocd_client(db, sub.id)
 
     cred_payload = {
@@ -457,6 +457,7 @@ def list_applications(sub: Subscription = Depends(require_active_subscription), 
         .order_by(GitOpsApplicationRecord.updated_at.desc())
         .all()
     )
+    sync_apps_status_from_argocd(db, sub.id, rows)
     return [
         {
             "id": a.id,
@@ -507,7 +508,7 @@ def create_application(
         argo_spec["source"] = normalize_argo_source(primary_source, req.targetRevision or "HEAD")
 
     argo_app_payload = {
-        "metadata": {"name": req.name, "namespace": "argocd"},
+        "metadata": {"name": req.name},
         "spec": argo_spec,
     }
     argo_res = argo_client.create_or_update_application(argo_app_payload)
@@ -653,8 +654,9 @@ def refresh_application(
     status_obj = live.get("status") or {}
     a.health_status = ((status_obj.get("health") or {}).get("status")) or a.health_status
     a.sync_status = ((status_obj.get("sync") or {}).get("status")) or a.sync_status
+    a.current_revision = ((status_obj.get("sync") or {}).get("revision")) or a.current_revision
     db.commit()
-    return {"healthStatus": a.health_status, "syncStatus": a.sync_status, "live": live}
+    return {"healthStatus": a.health_status, "syncStatus": a.sync_status, "currentRevision": a.current_revision, "live": live}
 
 
 @router.post("/applications/{app_id}/rollback")

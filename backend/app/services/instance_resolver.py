@@ -5,7 +5,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.models.gitops import EncryptedSecret
+from app.models.secret import EncryptedSecret
 from app.models.subscription import Subscription, ToolInstance
 from app.services.credential_service import retrieve_secret
 
@@ -314,8 +314,32 @@ def derive_harbor_project_for_instance(
                     return _normalize_harbor_project_slug(meta_proj)
         except Exception:
             pass
-    base_ns = str(subscription_namespace or instance.namespace or instance.subscription_id or "").strip()
+    sub_slug = str(instance.subscription_id or "").strip().lower().replace("_", "-")
+    if sub_slug:
+        return _normalize_harbor_project_slug(f"ci-{sub_slug}")
+    base_ns = str(subscription_namespace or instance.namespace or "").strip()
     return _normalize_harbor_project_slug(base_ns)
+
+
+def _derive_harbor_url_from_siblings(
+    siblings: list[ToolInstance],
+    tenant_ns: str,
+) -> str:
+    for sib in siblings:
+        s_url = str(sib.service_url or "").strip()
+        if not s_url:
+            continue
+        if ".svc" in s_url:
+            return f"http://harbor.{tenant_ns}-harbor.svc:80"
+    for sib in siblings:
+        s_url = str(sib.service_url or "").strip()
+        if not s_url:
+            continue
+        parsed = urlparse(s_url if "://" in s_url else f"http://{s_url}")
+        host = (parsed.hostname or "").strip()
+        if host and host not in ("127.0.0.1", "localhost"):
+            return f"http://{host}:30083"
+    return f"http://harbor.{tenant_ns}-harbor.svc:80"
 
 
 def resolve_harbor_instance_optional(
@@ -325,6 +349,7 @@ def resolve_harbor_instance_optional(
 ) -> Optional[ResolvedHarborClientConfig]:
     if require_active:
         _assert_active_subscription(db, subscription_id)
+    sub_obj = db.query(Subscription).filter(Subscription.id == subscription_id).first()
     instance = (
         db.query(ToolInstance)
         .filter(
@@ -333,11 +358,9 @@ def resolve_harbor_instance_optional(
         )
         .first()
     )
-    if not instance or not instance.service_url:
-        return None
 
     secret_data: dict = {}
-    if instance.credential_reference:
+    if instance and instance.credential_reference:
         try:
             secret_data = retrieve_secret(db, subscription_id, instance.credential_reference)
         except HTTPException:
@@ -361,7 +384,7 @@ def resolve_harbor_instance_optional(
         or secret_data.get("project")
         or ""
     ).strip()
-    if not raw_project and instance.credential_reference:
+    if not raw_project and instance and instance.credential_reference:
         sec_row = (
             db.query(EncryptedSecret)
             .filter(
@@ -378,20 +401,41 @@ def resolve_harbor_instance_optional(
             ).strip()
     if not raw_project and robot_username:
         raw_project = _project_from_robot_username(robot_username)
+
+    sub_slug = str(subscription_id or "").strip().lower().replace("_", "-")
     if not raw_project:
-        sub_obj = db.query(Subscription).filter(Subscription.id == subscription_id).first()
-        raw_project = (sub_obj.namespace if sub_obj else "") or instance.namespace or subscription_id
+        raw_project = f"ci-{sub_slug}" if sub_slug else ((sub_obj.namespace if sub_obj else "") or (instance.namespace if instance else ""))
 
     harbor_project = _normalize_harbor_project_slug(raw_project)
-    raw_url = str(instance.service_url).strip().rstrip("/")
+
+    raw_url = str(instance.service_url).strip().rstrip("/") if (instance and instance.service_url) else ""
+    tenant_ns = ((sub_obj.namespace if sub_obj else "") or (instance.namespace if instance else "") or subscription_id).strip().lower().replace("_", "-")
+    ns_value = (instance.namespace if instance else "") or (sub_obj.namespace if sub_obj else "") or tenant_ns
+    status_value = instance.status if instance else "ACTIVE"
+    instance_id_value = instance.id if instance else f"harbor-{subscription_id}"
+
+    if not raw_url:
+        siblings = (
+            db.query(ToolInstance)
+            .filter(ToolInstance.subscription_id == subscription_id)
+            .all()
+        )
+        if not siblings and (not sub_obj or sub_obj.status != "ACTIVE"):
+            return None
+        raw_url = _derive_harbor_url_from_siblings(siblings, tenant_ns)
+
     parsed = urlparse(raw_url if "://" in raw_url else f"https://{raw_url}")
     registry_host = (parsed.netloc or raw_url.replace("https://", "").replace("http://", "")).rstrip("/")
     insecure = parsed.scheme.lower() == "http"
     service_url = f"{parsed.scheme.lower()}://{registry_host}" if parsed.scheme else f"https://{registry_host}"
-    jenkins_cred_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"harbor-robot-{subscription_id}")[:64]
+
+    if robot_username and robot_password:
+        jenkins_cred_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"harbor-robot-{subscription_id}")[:64]
+    else:
+        jenkins_cred_id = "harbor-credentials"
 
     return ResolvedHarborClientConfig(
-        instance_id=instance.id,
+        instance_id=instance_id_value,
         subscription_id=subscription_id,
         service_url=service_url,
         registry_host=registry_host,
@@ -400,6 +444,6 @@ def resolve_harbor_instance_optional(
         robot_password=robot_password,
         jenkins_credential_id=jenkins_cred_id,
         insecure=insecure,
-        namespace=instance.namespace,
-        status=instance.status,
+        namespace=ns_value,
+        status=status_value,
     )

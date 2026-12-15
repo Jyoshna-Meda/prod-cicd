@@ -1172,6 +1172,9 @@ function renderStepGroovyLines(
       pub &&
       !pub.enabled &&
       !c.nexusRepo &&
+      !c.publishRegistry &&
+      !c.buildCommand &&
+      step.type !== 'NodePublish' &&
       step.type !== 'UploadGenericArtifact' &&
       step.type !== 'DownloadGenericArtifact'
     ) {

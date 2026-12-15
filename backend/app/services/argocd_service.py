@@ -564,3 +564,42 @@ def add_audit_log(
             metadata_json=metadata or {},
         )
     )
+
+
+def sync_apps_status_from_argocd(db: Session, subscription_id: str, apps: List[Any]) -> None:
+    if not apps:
+        return
+    try:
+        argo_client, _ = get_tenant_argocd_client(db, subscription_id)
+        live_items = argo_client.list_applications()
+    except Exception:
+        return
+
+    by_name = {
+        str((it.get("metadata") or {}).get("name") or ""): it
+        for it in live_items
+        if isinstance(it, dict)
+    }
+    dirty = False
+    for a in apps:
+        live = by_name.get(a.name)
+        if not live:
+            continue
+        st = live.get("status") or {}
+        new_health = (st.get("health") or {}).get("status")
+        new_sync = (st.get("sync") or {}).get("status")
+        new_rev = (st.get("sync") or {}).get("revision")
+        if new_health and new_health != a.health_status:
+            a.health_status = new_health
+            dirty = True
+        if new_sync and new_sync != a.sync_status:
+            a.sync_status = new_sync
+            dirty = True
+        if new_rev and hasattr(a, "current_revision") and new_rev != a.current_revision:
+            a.current_revision = new_rev
+            dirty = True
+    if dirty:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()

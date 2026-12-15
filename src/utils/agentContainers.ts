@@ -345,12 +345,11 @@ export function isStepSkippedByBranchPolicy(
   }
   if (
     step.type === 'MavenDeployNexus' ||
-    step.type === 'NodePublish' ||
     step.type === 'GradlePublishNexus' ||
     step.type === 'PythonPublish'
   ) {
     const pub = branchCfg?.artifactPublishing;
-    if (branchCfg && pub && !pub.enabled && !c.nexusRepo) return true;
+    if (branchCfg && pub && !pub.enabled && !c.nexusRepo && !c.publishRegistry && !c.buildCommand) return true;
   }
   return false;
 }

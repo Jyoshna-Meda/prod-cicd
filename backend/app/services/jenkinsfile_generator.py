@@ -212,7 +212,7 @@ def _rewrite_harbor_docker_push_in_jenkinsfile(
             rewritten = f"{rewritten} --insecure"
         return rewritten
 
-    updated = re.sub(r"/kaniko/executor[^\n'\"]+", _rewrite_kaniko_exec, updated)
+    updated = re.sub(r"/kaniko/executor[^\n'`]+", _rewrite_kaniko_exec, updated)
     return updated
 
 
@@ -991,7 +991,7 @@ def _render_step_lines(
             )
             cred_id = _normalize_jenkins_credential_id(
                 c.get("credentialsRef") or cont.get("credentialsRef"),
-                "<harbor-robot-credentials>",
+                "harbor-credentials",
             )
             is_http_insecure = raw_reg_url.lower().startswith("http://") or bool(c.get("insecureRegistry")) or (c.get("useTls") is False)
         all_steps = [
@@ -1668,9 +1668,9 @@ def _is_step_skipped_by_branch_policy(
     if stype == "DockerPush":
         if cont and not cont.get("enableDockerPush") and not c.get("registryUrl") and not c.get("imageName"):
             return True
-    if stype in ("MavenDeployNexus", "NodePublish", "GradlePublishNexus", "PythonPublish"):
+    if stype in ("MavenDeployNexus", "GradlePublishNexus", "PythonPublish"):
         pub = branch_cfg.get("artifactPublishing") or {}
-        if branch_cfg and pub and not pub.get("enabled") and not c.get("nexusRepo"):
+        if branch_cfg and pub and not pub.get("enabled") and not c.get("nexusRepo") and not c.get("publishRegistry") and not c.get("buildCommand"):
             return True
     return False
 

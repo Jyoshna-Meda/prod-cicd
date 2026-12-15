@@ -128,7 +128,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
   // Step 3: Deployment Source
   const [sourceType, setSourceType] = useState<DeploymentSourceType>('KubernetesYAML');
   const [singleRepoId, setSingleRepoId] = useState(firstGitRepo?.id || '');
-  const [revision, setRevision] = useState('main');
+  const [revision, setRevision] = useState('HEAD');
   const [pathOrChart, setPathOrChart] = useState('');
   const [directoryRecurse, setDirectoryRecurse] = useState(true);
   const [releaseName, setReleaseName] = useState('');
@@ -208,7 +208,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
         ? firstOciRepo?.id || ''
         : firstGitRepo?.id || ''
     );
-    setRevision(defaultSource === 'HelmRepo' || defaultSource === 'OciHelm' ? '1.0.0' : 'main');
+    setRevision(defaultSource === 'HelmRepo' || defaultSource === 'OciHelm' ? '1.0.0' : 'HEAD');
     setPathOrChart('');
     setReleaseName('');
     setValueFilesText('');
@@ -227,7 +227,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                   : 'KubernetesYAML',
               repoId: gitops.repositories[0].id,
               repoUrl: gitops.repositories[0].url,
-              targetRevision: gitops.repositories[0].type === 'Git' ? 'main' : '1.0.0',
+              targetRevision: gitops.repositories[0].type === 'Git' ? 'HEAD' : '1.0.0',
               path: gitops.repositories[0].type === 'Git' ? '.' : undefined,
               ref: 'source1',
             },
@@ -325,7 +325,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
         sourceKind: kind,
         repoId: singleRepoId,
         repoUrl: repo?.url || '',
-        targetRevision: revision || 'main',
+        targetRevision: revision || 'HEAD',
         path: kind !== 'HelmRepo' && kind !== 'OciHelm' ? pathOrChart || '.' : undefined,
         chart: kind === 'HelmRepo' || kind === 'OciHelm' ? pathOrChart : undefined,
         directoryRecurse: kind === 'KubernetesYAML' ? directoryRecurse : undefined,
@@ -457,10 +457,10 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
       setRevision('1.0.0');
     } else if (next === 'Kustomize') {
       setPathOrChart('overlays/dev');
-      setRevision('main');
+      setRevision('HEAD');
     } else {
       setPathOrChart(appName ? (next === 'KubernetesYAML' ? `apps/${appName}` : `charts/${appName}`) : '');
-      setRevision('main');
+      setRevision('HEAD');
     }
   };
 
@@ -491,7 +491,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
       if (src?.repoURL) {
         const repoMatch = gitops.repositories.find((r) => r.url === src.repoURL);
         if (repoMatch) setSingleRepoId(repoMatch.id);
-        setRevision(String(src.targetRevision || 'main'));
+        setRevision(String(src.targetRevision || 'HEAD'));
         if (src.chart) {
           setSourceType(String(src.repoURL).startsWith('oci://') ? 'OciHelm' : 'HelmRepo');
           setPathOrChart(String(src.chart));
@@ -636,8 +636,8 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
         syncPolicy: JSON.parse(JSON.stringify(syncPolicy)),
         healthStatus: 'Progressing',
         syncStatus: 'OutOfSync',
-        currentRevision: revision || 'main',
-        targetRevision: revision || 'main',
+        currentRevision: revision || 'HEAD',
+        targetRevision: revision || 'HEAD',
         lastSyncedAt: nowIso,
         lastRefreshedAt: nowIso,
         containerRegistryId: containerRegistryId || undefined,
@@ -1017,7 +1017,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                           namespace: namespace || 'default',
                         }}
                         defaultRepoId={singleRepoId}
-                        defaultBranch={revision || 'main'}
+                        defaultBranch={revision || 'HEAD'}
                         defaultBasePath={pathOrChart || `apps/${appName || 'my-app'}`}
                         onCommitted={(res) => {
                           setSingleRepoId(res.repositoryId);
@@ -1041,7 +1041,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                       namespace: namespace || 'default',
                     }}
                     defaultRepoId={singleRepoId}
-                    defaultBranch={revision || 'main'}
+                    defaultBranch={revision || 'HEAD'}
                     defaultBasePath={pathOrChart}
                     onCommitted={(res) => {
                       setSingleRepoId(res.repositoryId);
@@ -1293,7 +1293,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                                   sourceKind: 'KubernetesYAML',
                                   repoId: firstGitRepo?.id || '',
                                   repoUrl: firstGitRepo?.url || '',
-                                  targetRevision: 'main',
+                                  targetRevision: 'HEAD',
                                   path: 'environments/dev',
                                   ref: `src${prev.length + 1}`,
                                 },

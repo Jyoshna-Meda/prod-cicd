@@ -77,7 +77,7 @@ export const RepoDiscoveryDrawer: React.FC<RepoDiscoveryDrawerProps> = ({
       const res = await cdApi.fetchRepositoryFile(
         repository.id,
         filePath,
-        selectedRef || discovery?.default_branch || 'main'
+        selectedRef || discovery?.default_branch || 'HEAD'
       );
       setPreviewContent(res.content || '');
     } catch (err: any) {
@@ -89,7 +89,7 @@ export const RepoDiscoveryDrawer: React.FC<RepoDiscoveryDrawerProps> = ({
 
   if (!open || !repository) return null;
 
-  const activeRef = selectedRef || discovery?.default_branch || 'main';
+  const activeRef = selectedRef || discovery?.default_branch || 'HEAD';
   const helmCharts = discovery?.detected?.helm_charts || [];
   const kustomizeDirs = discovery?.detected?.kustomize_dirs || [];
   const yamlDirs = discovery?.detected?.yaml_dirs || [];
@@ -132,16 +132,22 @@ export const RepoDiscoveryDrawer: React.FC<RepoDiscoveryDrawerProps> = ({
                 disabled={loading}
                 className="rounded border border-[#CBD5E1] bg-[#F4F7FA] px-2.5 py-1 text-xs font-mono text-[#0C3346]"
               >
-                {(discovery?.branches || []).map((b) => (
-                  <option key={b} value={b}>
-                    branch: {b}
-                  </option>
-                ))}
-                {(discovery?.tags || []).slice(0, 15).map((t) => (
-                  <option key={t} value={t}>
-                    tag: {t}
-                  </option>
-                ))}
+                {(discovery?.branches || []).map((b: any) => {
+                  const name = typeof b === 'string' ? b : b?.name || '';
+                  return (
+                    <option key={name} value={name}>
+                      branch: {name}
+                    </option>
+                  );
+                })}
+                {(discovery?.tags || []).slice(0, 15).map((t: any) => {
+                  const name = typeof t === 'string' ? t : t?.name || '';
+                  return (
+                    <option key={name} value={name}>
+                      tag: {name}
+                    </option>
+                  );
+                })}
                 {!discovery?.branches?.length && <option value={activeRef}>{activeRef}</option>}
               </select>
             </div>

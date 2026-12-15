@@ -1,0 +1,4 @@
+{
+  "jwtSecret": "33ccd1d540e5f124f01c315005eefa15586441ccd79fd21a0a2a3ce4517feb51",
+  "encryptionKeyHex": "d4ebbae569638bc4d8e6abdf8b6da7cff10cc4adbbb7f24b85fa81f9798b2787"
+}

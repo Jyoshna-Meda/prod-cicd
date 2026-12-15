@@ -1,6 +1,8 @@
 import base64
 import hashlib
+import os
 import ssl
+import tempfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -98,7 +100,7 @@ def parse_kubeconfig_yaml(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Kubeconfig cluster entry is missing 'server' endpoint.",
         )
-    validate_external_url(server, allow_http=False, allow_private=False)
+    validate_external_url(server, allow_http=False, allow_private=True)
 
     tls_skip = bool(cluster_cfg.get("insecure-skip-tls-verify", False))
     ca_data_b64 = cluster_cfg.get("certificate-authority-data")
@@ -153,12 +155,51 @@ def parse_kubeconfig_yaml(
     }
 
 
-def _build_ssl_verify(tls_verify: bool = True, ca_pem: Optional[str] = None) -> Any:
-    if not tls_verify:
+def _maybe_decode_pem(val: Optional[str]) -> Optional[str]:
+    if not val or not val.strip():
+        return None
+    s = val.strip()
+    if "-----BEGIN " in s:
+        return s
+    return _decode_b64_pem(s)
+
+
+def _build_ssl_verify(
+    tls_verify: bool = True,
+    ca_pem: Optional[str] = None,
+    client_cert_pem: Optional[str] = None,
+    client_key_pem: Optional[str] = None,
+) -> Any:
+    cert_pem = _maybe_decode_pem(client_cert_pem)
+    key_pem = _maybe_decode_pem(client_key_pem)
+    ca_decoded = _maybe_decode_pem(ca_pem)
+
+    if not tls_verify and not (cert_pem and key_pem):
         return False
-    if ca_pem and ca_pem.strip():
-        return ssl.create_default_context(cadata=ca_pem)
-    return True
+
+    if tls_verify:
+        ctx = ssl.create_default_context(cadata=ca_decoded) if ca_decoded else ssl.create_default_context()
+    else:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+    if cert_pem and key_pem:
+        with tempfile.NamedTemporaryFile("w", suffix=".crt", delete=False) as cf, tempfile.NamedTemporaryFile(
+            "w", suffix=".key", delete=False
+        ) as kf:
+            cf.write(cert_pem)
+            kf.write(key_pem)
+            cf_path, kf_path = cf.name, kf.name
+        try:
+            ctx.load_cert_chain(certfile=cf_path, keyfile=kf_path)
+        finally:
+            for p in (cf_path, kf_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    return ctx
 
 
 def _k8s_headers(bearer_token: Optional[str]) -> Dict[str, str]:
@@ -173,6 +214,8 @@ def validate_kubernetes_cluster(
     api_endpoint: str,
     bearer_token: Optional[str] = None,
     ca_pem: Optional[str] = None,
+    client_cert_pem: Optional[str] = None,
+    client_key_pem: Optional[str] = None,
     tls_verify: bool = True,
     allowed_namespaces: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -180,9 +223,14 @@ def validate_kubernetes_cluster(
     Validate live Kubernetes API reachability, TLS, authentication, K8s version,
     SelfSubjectAccessReview namespace permissions, resource discovery, and Argo Rollouts CRD.
     """
-    validate_external_url(api_endpoint, allow_http=False, allow_private=False)
+    validate_external_url(api_endpoint, allow_http=False, allow_private=True)
     base = api_endpoint.rstrip("/")
-    verify = _build_ssl_verify(tls_verify=tls_verify, ca_pem=ca_pem)
+    verify = _build_ssl_verify(
+        tls_verify=tls_verify,
+        ca_pem=ca_pem,
+        client_cert_pem=client_cert_pem,
+        client_key_pem=client_key_pem,
+    )
     headers = _k8s_headers(bearer_token)
     checked_at = datetime.now(timezone.utc).isoformat()
 
@@ -349,12 +397,19 @@ def fetch_cluster_live_details(
     api_endpoint: str,
     bearer_token: Optional[str] = None,
     ca_pem: Optional[str] = None,
+    client_cert_pem: Optional[str] = None,
+    client_key_pem: Optional[str] = None,
     tls_verify: bool = True,
     allowed_namespaces: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    validate_external_url(api_endpoint, allow_http=False, allow_private=False)
+    validate_external_url(api_endpoint, allow_http=False, allow_private=True)
     base = api_endpoint.rstrip("/")
-    verify = _build_ssl_verify(tls_verify=tls_verify, ca_pem=ca_pem)
+    verify = _build_ssl_verify(
+        tls_verify=tls_verify,
+        ca_pem=ca_pem,
+        client_cert_pem=client_cert_pem,
+        client_key_pem=client_key_pem,
+    )
     headers = _k8s_headers(bearer_token)
 
     namespaces: List[Dict[str, Any]] = []
@@ -485,7 +540,7 @@ def query_prometheus_metrics(
             "series": {},
         }
 
-    validate_external_url(url, allow_http=True, allow_private=False)
+    validate_external_url(url, allow_http=True, allow_private=True)
     base = url.rstrip("/")
 
     queries = {

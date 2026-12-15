@@ -798,6 +798,7 @@ export const GitOpsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       })
         .then(() => {
           void refreshGitOpsData();
+          setTimeout(() => void refreshGitOpsData(), 2500);
           addToast({
             type: 'success',
             title: opts?.dryRun ? 'Argo CD Dry-Run Completed' : 'Argo CD Sync Triggered',
@@ -819,7 +820,7 @@ export const GitOpsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     (appId: string, hard = false) => {
       const app = gitops.applications.find((a) => a.id === appId);
       if (!app) return;
-      void apiRequest<{ healthStatus: string; syncStatus: string }>(
+      void apiRequest<{ healthStatus: string; syncStatus: string; currentRevision?: string }>(
         `/api/gitops/applications/${appId}/refresh?hard=${hard ? 'true' : 'false'}`,
         { method: 'POST' }
       )
@@ -833,6 +834,7 @@ export const GitOpsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     ...a,
                     healthStatus: (res.healthStatus as GitOpsApplication['healthStatus']) || a.healthStatus,
                     syncStatus: (res.syncStatus as GitOpsApplication['syncStatus']) || a.syncStatus,
+                    currentRevision: res.currentRevision || a.currentRevision,
                     lastRefreshedAt: nowIso,
                   }
                 : a

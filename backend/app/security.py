@@ -373,6 +373,50 @@ def resolve_approval_subscription(
     )
 
 
+_PRIVATE_BLOCKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
+def _verify_same_network_and_reachable(
+    target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int
+) -> None:
+    try:
+        family = socket.AF_INET6 if target_ip.version == 6 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.connect((str(target_ip), port))
+            local_ip = ipaddress.ip_address(s.getsockname()[0])
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Private IP {target_ip} has no route from this network ({exc}).",
+        )
+
+    if local_ip.is_loopback or local_ip.is_link_local or not local_ip.is_private:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Target {target_ip} is not on the same private network as this host ({local_ip}).",
+        )
+
+    same_block = any(local_ip in net and target_ip in net for net in _PRIVATE_BLOCKS)
+    if not same_block:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Private IP {target_ip} is in a different private network block from {local_ip}.",
+        )
+
+    try:
+        with socket.create_connection((str(target_ip), port), timeout=3.0):
+            pass
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Private IP {target_ip}:{port} is not reachable ({exc}).",
+        )
+
+
 def validate_external_url(url: str, allow_http: bool = True, allow_private: bool = False) -> str:
     parsed = urlparse((url or "").strip())
     allowed_schemes = ("https", "http") if allow_http else ("https",)
@@ -383,39 +427,38 @@ def validate_external_url(url: str, allow_http: bool = True, allow_private: bool
         )
 
     host = parsed.hostname.lower()
-    if not allow_private:
-        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"):
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Loopback and metadata hostnames are not permitted.",
+        )
+
+    def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Loopback and metadata hostnames are not permitted.",
+                detail="Loopback, link-local, or reserved IP addresses are not permitted.",
             )
-        try:
-            ip_obj = ipaddress.ip_address(host)
-            if (
-                ip_obj.is_private
-                or ip_obj.is_loopback
-                or ip_obj.is_link_local
-                or ip_obj.is_multicast
-                or ip_obj.is_reserved
-            ):
+        if ip_obj.is_private:
+            if not allow_private:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Private or reserved IP addresses are not permitted.",
                 )
-        except ValueError:
-            # Domain name: verify DNS resolution does not point to loopback/metadata if resolvable
-            try:
-                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-                for info in infos:
-                    resolved_ip = ipaddress.ip_address(info[4][0])
-                    if resolved_ip.is_loopback or resolved_ip.is_link_local or resolved_ip.is_private:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail="Hostname resolves to a restricted internal network address.",
-                        )
-            except socket.gaierror:
-                # Allow DNS resolution failures to be surfaced cleanly by the HTTP client later
-                pass
+            _verify_same_network_and_reachable(ip_obj, port)
+
+    try:
+        _check_ip(ipaddress.ip_address(host))
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for info in infos:
+                _check_ip(ipaddress.ip_address(info[4][0]))
+        except socket.gaierror:
+            pass
+
     return url.strip()
 
 

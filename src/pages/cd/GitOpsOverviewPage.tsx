@@ -60,7 +60,7 @@ export const GitOpsOverviewPage: React.FC = () => {
 
   const [showCompletedChecklist, setShowCompletedChecklist] = useState(false);
   const [overview, setOverview] = useState<CDOverviewSummary | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [projectFilter, setProjectFilter] = useState('');
   const [envFilter, setEnvFilter] = useState('');
   const [clusterFilter, setClusterFilter] = useState('');
@@ -79,7 +79,7 @@ export const GitOpsOverviewPage: React.FC = () => {
       });
       setOverview(res);
     } catch {
-      setOverview(null);
+      setOverview((prev) => prev);
     } finally {
       setLoading(false);
     }
@@ -161,7 +161,7 @@ export const GitOpsOverviewPage: React.FC = () => {
           'Synchronize your application and monitor Kubernetes resource health, drift, logs and deployment history.',
         buttonLabel: 'View Applications',
         to: '/cd/applications',
-        completed: overview ? overview.onboarding.applicationDeployed : hasSyncedDeployment,
+        completed: overview ? overview.onboarding.applicationDeployed : (gitops.applications.length > 0 || hasSyncedDeployment),
         summaryText: hasSyncedDeployment
           ? `${gitops.deployments.length} deployment ${gitops.deployments.length === 1 ? 'event' : 'events'} recorded`
           : undefined,
@@ -425,7 +425,12 @@ export const GitOpsOverviewPage: React.FC = () => {
           </div>
         ) : null}
 
-        {!allCompleted ? (
+        {loading && !overview ? (
+          <div className="rounded-lg border border-[#CBD5E1] bg-white p-12 flex items-center justify-center gap-2.5 text-xs text-[#64748B]">
+            <Loader2 className="w-4 h-4 animate-spin text-[#0C3346]" />
+            <span>Loading GitOps Overview...</span>
+          </div>
+        ) : !allCompleted ? (
           <>
             <div className="rounded-lg border border-[#CBD5E1] bg-white p-6 space-y-4">
               <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
