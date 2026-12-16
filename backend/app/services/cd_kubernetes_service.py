@@ -571,3 +571,125 @@ def query_prometheus_metrics(
         "series": series,
         "errors": errors,
     }
+
+
+def ensure_docker_registry_secret(
+    *,
+    api_endpoint: str,
+    namespace: str,
+    secret_name: str,
+    registry_url: str,
+    username: str,
+    password: str,
+    bearer_token: Optional[str] = None,
+    ca_pem: Optional[str] = None,
+    client_cert_pem: Optional[str] = None,
+    client_key_pem: Optional[str] = None,
+    tls_verify: bool = True,
+    email: str = "",
+) -> Dict[str, Any]:
+    """Create or update a kubernetes.io/dockerconfigjson imagePullSecret in the target namespace."""
+    import json
+    from urllib.parse import urlparse
+
+    clean_ns = (namespace or "default").strip() or "default"
+    clean_secret = (secret_name or "").strip()
+    if not clean_secret:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ImagePullSecret name is required.")
+    if not registry_url or not (username or password):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Registry URL and credentials are required to configure the ImagePullSecret.",
+        )
+
+    parsed_reg = urlparse(registry_url if "://" in registry_url else f"https://{registry_url}")
+    reg_host = (parsed_reg.netloc or registry_url.replace("https://", "").replace("http://", "")).rstrip("/")
+    if not reg_host:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid container registry URL.")
+
+    base = validate_external_url(api_endpoint, allow_http=False, allow_private=True).rstrip("/")
+    verify = _build_ssl_verify(
+        tls_verify=tls_verify,
+        ca_pem=ca_pem,
+        client_cert_pem=client_cert_pem,
+        client_key_pem=client_key_pem,
+    )
+    headers = _k8s_headers(bearer_token)
+
+    auth_b64 = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    entry: Dict[str, Any] = {"username": username, "password": password, "auth": auth_b64}
+    if email:
+        entry["email"] = email
+    dockerconfig_b64 = base64.b64encode(
+        json.dumps({"auths": {reg_host: entry}}).encode("utf-8")
+    ).decode("ascii")
+
+    secret_manifest = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": clean_secret,
+            "namespace": clean_ns,
+            "labels": {
+                "app.kubernetes.io/managed-by": "devforge-cd",
+            },
+        },
+        "type": "kubernetes.io/dockerconfigjson",
+        "data": {
+            ".dockerconfigjson": dockerconfig_b64,
+        },
+    }
+
+    with httpx.Client(verify=verify, timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+        ns_resp = client.get(f"{base}/api/v1/namespaces/{quote(clean_ns, safe='')}", headers=headers)
+        if ns_resp.status_code == 404:
+            create_ns_resp = client.post(
+                f"{base}/api/v1/namespaces",
+                headers=headers,
+                json={"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": clean_ns}},
+            )
+            if create_ns_resp.status_code not in (200, 201, 409):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Target namespace '{clean_ns}' does not exist and could not be created (HTTP {create_ns_resp.status_code}).",
+                )
+
+        secret_url = f"{base}/api/v1/namespaces/{quote(clean_ns, safe='')}/secrets/{quote(clean_secret, safe='')}"
+        existing_resp = client.get(secret_url, headers=headers)
+        if existing_resp.status_code == 200:
+            existing_meta = (existing_resp.json() or {}).get("metadata") or {}
+            if existing_meta.get("resourceVersion"):
+                secret_manifest["metadata"]["resourceVersion"] = existing_meta["resourceVersion"]
+            write_resp = client.put(secret_url, headers=headers, json=secret_manifest)
+            action = "updated"
+        elif existing_resp.status_code == 404:
+            write_resp = client.post(
+                f"{base}/api/v1/namespaces/{quote(clean_ns, safe='')}/secrets",
+                headers=headers,
+                json=secret_manifest,
+            )
+            action = "created"
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Unable to inspect secret '{clean_secret}' in namespace '{clean_ns}' (HTTP {existing_resp.status_code}).",
+            )
+
+        if write_resp.status_code not in (200, 201):
+            err_msg = ""
+            try:
+                err_msg = (write_resp.json() or {}).get("message") or ""
+            except Exception:
+                err_msg = write_resp.text[:200]
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to {action[:-1] if action.endswith('d') else action} ImagePullSecret '{clean_secret}' in '{clean_ns}' (HTTP {write_resp.status_code}): {err_msg}".strip(),
+            )
+
+    return {
+        "ok": True,
+        "action": action,
+        "namespace": clean_ns,
+        "secretName": clean_secret,
+        "registryHost": reg_host,
+    }

@@ -460,6 +460,20 @@ def fetch_git_file(
     )
 
 
+def _extract_github_error(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get("message"):
+            errs = data.get("errors")
+            if isinstance(errs, list) and errs:
+                details = "; ".join(str(e.get("message") or e) if isinstance(e, dict) else str(e) for e in errs[:3])
+                return f"{data['message']} ({details})"
+            return str(data["message"])
+    except Exception:
+        pass
+    return resp.text[:250] or f"HTTP {resp.status_code}"
+
+
 def commit_files_to_git(
     *,
     repo_url: str,
@@ -477,32 +491,44 @@ def commit_files_to_git(
     if detect_git_provider(repo_url) != "github":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Automated Git write operations require a connected GitHub repository with write token.",
+            detail="Automated Git write operations require a connected GitHub repository with a Personal Access Token.",
         )
     owner, repo = parse_github_owner_repo(repo_url)
-    target_branch = branch
+    target_branch = (branch or "").strip() or "HEAD"
     pr_url: Optional[str] = None
     pr_number: Optional[int] = None
 
     with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
         headers = _github_headers(token)
-        if not branch or branch.strip().upper() == "HEAD":
+        if not target_branch or target_branch.upper() == "HEAD":
             repo_resp = client.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}", headers=headers)
             if repo_resp.status_code >= 400:
+                gh_err = _extract_github_error(repo_resp)
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Cannot resolve default branch for {owner}/{repo} (HTTP {repo_resp.status_code}).",
+                    detail=f"Cannot access {owner}/{repo} with the provided PAT (HTTP {repo_resp.status_code}): {gh_err}",
                 )
             branch = str(repo_resp.json().get("default_branch") or "main")
-            if commit_mode != "PullRequest":
-                target_branch = branch
+            target_branch = branch
+        else:
+            branch = target_branch
+
         if commit_mode == "PullRequest":
             ref_resp = client.get(
                 f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/ref/heads/{quote(branch, safe='')}",
                 headers=headers,
             )
             if ref_resp.status_code >= 400:
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Cannot resolve base branch '{branch}'.")
+                gh_err = _extract_github_error(ref_resp)
+                if ref_resp.status_code == 409 or "empty" in gh_err.lower():
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Repository {owner}/{repo} has no initial commits on '{branch}'. Use 'Direct Commit to Branch' for the first commit before opening a PR.",
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Cannot resolve base branch '{branch}' on {owner}/{repo}: {gh_err}",
+                )
             base_sha = (ref_resp.json().get("object") or {}).get("sha")
             target_branch = f"gitops/{uuid.uuid4().hex[:8]}"
             cr_resp = client.post(
@@ -511,7 +537,11 @@ def commit_files_to_git(
                 json={"ref": f"refs/heads/{target_branch}", "sha": base_sha},
             )
             if cr_resp.status_code >= 400:
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to create feature branch for GitOps PR.")
+                gh_err = _extract_github_error(cr_resp)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Failed to create feature branch '{target_branch}' for GitOps PR: {gh_err}",
+                )
 
         commit_sha = ""
         committed_paths: List[str] = []
@@ -532,9 +562,10 @@ def commit_files_to_git(
                 json=body,
             )
             if put_resp.status_code >= 400:
+                gh_err = _extract_github_error(put_resp)
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"GitHub commit failed for '{fpath}': {put_resp.text[:250]}",
+                    detail=f"GitHub commit failed for '{fpath}': {gh_err}",
                 )
             commit_sha = ((put_resp.json().get("commit") or {}).get("sha")) or commit_sha
             committed_paths.append(fpath)
@@ -551,7 +582,11 @@ def commit_files_to_git(
                 },
             )
             if pr_resp.status_code >= 400:
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to open GitOps Pull Request.")
+                gh_err = _extract_github_error(pr_resp)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Manifests pushed to branch '{target_branch}', but opening Pull Request failed: {gh_err}",
+                )
             pr_data = pr_resp.json()
             pr_url = pr_data.get("html_url")
             pr_number = pr_data.get("number")

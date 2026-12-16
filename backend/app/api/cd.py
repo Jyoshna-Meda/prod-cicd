@@ -97,6 +97,7 @@ from app.services.cd_git_service import (
     update_git_yaml_key,
 )
 from app.services.cd_kubernetes_service import (
+    ensure_docker_registry_secret,
     fetch_cluster_live_details,
     parse_kubeconfig_yaml,
     query_prometheus_metrics,
@@ -753,6 +754,97 @@ def preview_repository_file(
     file_data = fetch_git_file(repo_url=rec.url, file_path=path, ref=ref, token=token)
     file_data["content"] = sanitize_manifest_secrets(file_data["content"])
     return file_data
+
+_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH_KEY)",
+    re.IGNORECASE,
+)
+
+
+def _parse_dotenv_content(raw_text: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    seen = set()
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            val = val[1:-1]
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(
+            {
+                "key": key,
+                "value": val,
+                "isSensitive": bool(_SENSITIVE_ENV_KEY_RE.search(key)),
+            }
+        )
+    return items
+
+
+@router.get("/repositories/{repo_id}/detect-env")
+def detect_repository_env_file(
+    repo_id: str,
+    path: str = Query(""),
+    ref: str = Query("main"),
+    sub: Subscription = Depends(require_active_subscription),
+    db: Session = Depends(get_db),
+):
+    rec = (
+        db.query(GitOpsRepositoryRecord)
+        .filter(GitOpsRepositoryRecord.id == repo_id, GitOpsRepositoryRecord.subscription_id == sub.id)
+        .first()
+    )
+    if not rec:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+    token = None
+    if rec.credential_reference:
+        try:
+            sec = retrieve_secret(db, sub.id, rec.credential_reference)
+            token = sec.get("secret")
+        except Exception:
+            pass
+
+    clean_dir = (path or "").strip().strip("/")
+    if clean_dir == ".":
+        clean_dir = ""
+    candidates: List[str] = []
+    if clean_dir:
+        candidates.append(f"{clean_dir}/.env")
+    candidates.append(".env")
+
+    for candidate in candidates:
+        try:
+            file_data = fetch_git_file(repo_url=rec.url, file_path=candidate, ref=ref or "main", token=token)
+            parsed = _parse_dotenv_content(file_data.get("content") or "")
+            return {
+                "found": True,
+                "path": candidate,
+                "ref": ref or "main",
+                "variables": parsed,
+            }
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                continue
+            raise
+
+    return {
+        "found": False,
+        "path": candidates[0],
+        "ref": ref or "main",
+        "variables": [],
+    }
+
 
 
 @router.delete("/repositories/{repo_id}")
@@ -2208,15 +2300,34 @@ def commit_cd_manifests(
     db: Session = Depends(get_db),
 ):
     require_cd_permission(db, sub.id, user, "manifest_build")
-    repo = db.query(GitOpsRepositoryRecord).filter(GitOpsRepositoryRecord.id == req.repositoryId, GitOpsRepositoryRecord.subscription_id == sub.id).first()
+    repo = (
+        db.query(GitOpsRepositoryRecord)
+        .filter(GitOpsRepositoryRecord.id == req.repositoryId, GitOpsRepositoryRecord.subscription_id == sub.id)
+        .first()
+    )
     if not repo:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
-    if not repo.credential_reference:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Repository has no write token configured for Git commits.")
-    sec = retrieve_secret(db, sub.id, repo.credential_reference)
-    token = str(sec.get("secret") or "")
+
+    provided_pat = (req.patToken or "").strip()
+    token = provided_pat
     if not token:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Repository credential secret is empty.")
+        if not repo.credential_reference:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="GitHub Personal Access Token (PAT) is required to commit manifests and open a PR.",
+            )
+        sec = retrieve_secret(db, sub.id, repo.credential_reference)
+        token = str(sec.get("secret") or "").strip()
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Stored repository credential is empty. Please provide a GitHub Personal Access Token (PAT).",
+            )
+        if token.startswith("-----BEGIN "):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Selected repository uses an SSH key. Please provide a GitHub Personal Access Token (PAT) to commit and open a PR.",
+            )
 
     bundle = generate_manifest_bundle(req.spec, output_format=req.outputFormat, base_path=req.basePath)
     commit_res = commit_files_to_git(
@@ -2228,6 +2339,17 @@ def commit_cd_manifests(
         commit_mode=req.commitMode,
         pr_title=req.prTitle,
     )
+
+    if provided_pat and (req.saveToken or not repo.credential_reference):
+        repo.credential_reference = store_secret(
+            db,
+            sub.id,
+            "gitops_repo",
+            {"secret": provided_pat, "username": "git"},
+            existing_reference=repo.credential_reference,
+            metadata={"repo_url": repo.url, "auth_method": "PersonalAccessToken"},
+        )
+
     add_audit_log(
         db,
         sub.id,
@@ -2629,6 +2751,166 @@ def list_cd_registries(sub: Subscription = Depends(require_active_subscription),
                 }
             )
     return items
+
+@router.post("/registries/sync-secret")
+def sync_registry_pull_secret(
+    payload: Dict[str, Any],
+    sub: Subscription = Depends(require_active_subscription),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Ensure the selected container registry's ImagePullSecret exists in the target cluster namespace."""
+    require_cd_permission(db, sub.id, user, "manifest_build")
+    cluster_id = str(payload.get("clusterId") or "").strip()
+    namespace = str(payload.get("namespace") or "default").strip() or "default"
+    secret_name = str(payload.get("secretName") or "").strip()
+    registry_id = str(payload.get("registryId") or "").strip()
+
+    if not cluster_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Target clusterId is required.")
+    if not secret_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="secretName is required.")
+
+    cluster = (
+        db.query(GitOpsClusterRecord)
+        .filter(GitOpsClusterRecord.id == cluster_id, GitOpsClusterRecord.subscription_id == sub.id)
+        .first()
+    )
+    if not cluster:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target cluster not found.")
+
+    reg_url = ""
+    cred_ref = None
+    reg_label = secret_name
+
+    if registry_id.startswith("platform-"):
+        inst_id = registry_id.removeprefix("platform-")
+        inst = (
+            db.query(ToolInstance)
+            .filter(ToolInstance.id == inst_id, ToolInstance.subscription_id == sub.id)
+            .first()
+        )
+        if not inst:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Platform registry instance not found.")
+        reg_url = (inst.service_url or "").rstrip("/")
+        cred_ref = inst.credential_reference
+        reg_label = f"{inst.tool_type.title()} ({inst.instance_name})"
+    elif registry_id:
+        reg = (
+            db.query(CDContainerRegistry)
+            .filter(CDContainerRegistry.id == registry_id, CDContainerRegistry.subscription_id == sub.id)
+            .first()
+        )
+        if not reg:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Container registry not found.")
+        reg_url = (reg.registry_url or "").rstrip("/")
+        cred_ref = reg.credential_reference
+        reg_label = reg.name
+    else:
+        reg = (
+            db.query(CDContainerRegistry)
+            .filter(
+                CDContainerRegistry.subscription_id == sub.id,
+                CDContainerRegistry.image_pull_secret_name == secret_name,
+            )
+            .first()
+        )
+        if reg:
+            reg_url = (reg.registry_url or "").rstrip("/")
+            cred_ref = reg.credential_reference
+            reg_label = reg.name
+        else:
+            provisioned = (
+                db.query(ToolInstance)
+                .filter(
+                    ToolInstance.subscription_id == sub.id,
+                    ToolInstance.tool_type.in_(["harbor", "nexus"]),
+                )
+                .all()
+            )
+            for inst in provisioned:
+                if f"{inst.tool_type}-pull-secret" == secret_name and inst.service_url:
+                    reg_url = inst.service_url.rstrip("/")
+                    cred_ref = inst.credential_reference
+                    reg_label = f"{inst.tool_type.title()} ({inst.instance_name})"
+                    break
+
+    if not reg_url or not cred_ref:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No stored registry credentials found for ImagePullSecret '{secret_name}'.",
+        )
+
+    reg_sec = retrieve_secret(db, sub.id, cred_ref)
+    reg_user = str(reg_sec.get("username") or reg_sec.get("robot_username") or "").strip()
+    reg_pass = str(
+        reg_sec.get("secret")
+        or reg_sec.get("password")
+        or reg_sec.get("api_token")
+        or reg_sec.get("token")
+        or ""
+    ).strip()
+
+    if not reg_pass:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Stored credentials for registry '{reg_label}' are empty.",
+        )
+
+    bearer_token = None
+    ca_cert = None
+    client_cert_b64 = None
+    client_key_b64 = None
+    if cluster.credential_reference:
+        c_sec = retrieve_secret(db, sub.id, cluster.credential_reference)
+        bearer_token = c_sec.get("bearer_token") or None
+        ca_cert = c_sec.get("ca_cert") or None
+        client_cert_b64 = c_sec.get("client_cert_b64") or None
+        client_key_b64 = c_sec.get("client_key_b64") or None
+        if not bearer_token and not (client_cert_b64 and client_key_b64) and c_sec.get("kubeconfig"):
+            try:
+                parsed_saved = parse_kubeconfig_yaml(
+                    c_sec["kubeconfig"], selected_context=c_sec.get("selected_context") or None
+                )
+                bearer_token = parsed_saved.get("bearer_token") or None
+                ca_cert = ca_cert or parsed_saved.get("ca_data_b64") or None
+                client_cert_b64 = parsed_saved.get("client_cert_b64") or None
+                client_key_b64 = parsed_saved.get("client_key_b64") or None
+            except Exception:
+                pass
+
+    result = ensure_docker_registry_secret(
+        api_endpoint=cluster.api_endpoint,
+        namespace=namespace,
+        secret_name=secret_name,
+        registry_url=reg_url,
+        username=reg_user,
+        password=reg_pass,
+        bearer_token=bearer_token,
+        ca_pem=ca_cert,
+        client_cert_pem=client_cert_b64,
+        client_key_pem=client_key_b64,
+        tls_verify=bool((cluster.config_json or {}).get("tlsVerify", True)),
+    )
+    add_audit_log(
+        db,
+        sub.id,
+        user.id,
+        user.username,
+        "RegistrySecretSync",
+        f"{result['action'].title()} ImagePullSecret '{secret_name}' in namespace '{namespace}' on cluster '{cluster.name}'",
+        cluster.name,
+        metadata={
+            "clusterId": cluster.id,
+            "namespace": namespace,
+            "secretName": secret_name,
+            "registryHost": result["registryHost"],
+            "action": result["action"],
+        },
+    )
+    db.commit()
+    return result
+
 
 
 @router.post("/registries", status_code=status.HTTP_201_CREATED)

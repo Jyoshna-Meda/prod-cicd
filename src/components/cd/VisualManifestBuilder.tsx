@@ -1,16 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
+  Eye,
+  EyeOff,
   FileCode2,
+  FolderGit2,
+  GitBranch,
   GitPullRequest,
+  KeyRound,
   Loader2,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import { cdApi } from '../../services/gitops/cdApi';
 import { useGitOps } from '../../context/GitOpsContext';
@@ -21,6 +30,7 @@ export interface VisualManifestBuilderProps {
   defaultRepoId?: string;
   defaultBranch?: string;
   defaultBasePath?: string;
+  defaultClusterId?: string;
   onCommitted?: (result: {
     repositoryId: string;
     branch: string;
@@ -54,9 +64,10 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
   defaultRepoId,
   defaultBranch = 'main',
   defaultBasePath = '',
+  defaultClusterId,
   onCommitted,
 }) => {
-  const { gitops } = useGitOps();
+  const { gitops, refreshGitOpsData } = useGitOps();
   const { addToast } = useApp();
 
   const gitRepos = gitops.repositories.filter((r) => r.type === 'Git');
@@ -165,6 +176,7 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
         configMapKey: String(item.configMapKey || ''),
       }));
   });
+  const envFileInputRef = useRef<HTMLInputElement | null>(null);
   const [configVars, setConfigVars] = useState<{ key: string; value: string }[]>(() => {
     const cm = initialSpec?.configMapData;
     if (!cm || typeof cm !== 'object') return [];
@@ -186,6 +198,23 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
   const [imagePullSecretName, setImagePullSecretName] = useState(
     String(initialSpec?.imagePullSecretName || gitops.containerRegistries[0]?.imagePullSecretName || '')
   );
+
+  const [selectedRegistryId, setSelectedRegistryId] = useState<string>(() => {
+    const initSecret = String(initialSpec?.imagePullSecretName || '');
+    const match = gitops.containerRegistries.find((r) => r.imagePullSecretName === initSecret);
+    return match?.id || (!initSecret ? gitops.containerRegistries[0]?.id || '' : '');
+  });
+  const [targetClusterId, setTargetClusterId] = useState<string>(
+    defaultClusterId || gitops.clusters[0]?.id || ''
+  );
+  const [syncingSecret, setSyncingSecret] = useState(false);
+  const [secretSyncStatus, setSecretSyncStatus] = useState<{ ok: boolean; message: string } | null>(null);
+  const [detectingEnv, setDetectingEnv] = useState(false);
+  const [envDetectStatus, setEnvDetectStatus] = useState<{
+    kind: 'info' | 'warning' | 'error';
+    message: string;
+  } | null>(null);
+  const lastAutoDetectKeyRef = useRef<string>('');
 
   // 7. Scheduling (nodeSelector, tolerations, affinity)
   const [showScheduling, setShowScheduling] = useState<boolean>(
@@ -229,13 +258,198 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
   const [generatedFiles, setGeneratedFiles] = useState<{ path: string; content: string }[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
-  const [commitResult, setCommitResult] = useState<{ mode: string; commit_sha?: string; pr_url?: string } | null>(null);
+  const [commitResult, setCommitResult] = useState<{ mode: string; commit_sha?: string; pr_url?: string; branch?: string } | null>(null);
+  const [patModalOpen, setPatModalOpen] = useState(false);
+  const [patToken, setPatToken] = useState('');
+  const [showPatToken, setShowPatToken] = useState(false);
+  const [savePatToken, setSavePatToken] = useState(true);
+  const [commitMessageInput, setCommitMessageInput] = useState('');
+  const [prTitleInput, setPrTitleInput] = useState('');
+  const [patModalError, setPatModalError] = useState('');
+
+  const selectedRepo = gitRepos.find((r) => r.id === repoId);
+  const hasStoredRepoToken = selectedRepo?.credentialStatus === 'Configured';
 
   useEffect(() => {
     if (!repoId && gitRepos[0]?.id) {
       setRepoId(gitRepos[0].id);
     }
   }, [gitRepos, repoId]);
+
+  useEffect(() => {
+    if (defaultClusterId) {
+      setTargetClusterId(defaultClusterId);
+    } else if (!targetClusterId && gitops.clusters[0]?.id) {
+      setTargetClusterId(gitops.clusters[0].id);
+    }
+  }, [defaultClusterId, gitops.clusters, targetClusterId]);
+
+  useEffect(() => {
+    if (!selectedRegistryId && imagePullSecretName && gitops.containerRegistries.length > 0) {
+      const match = gitops.containerRegistries.find((r) => r.imagePullSecretName === imagePullSecretName);
+      if (match) setSelectedRegistryId(match.id);
+    }
+  }, [gitops.containerRegistries, imagePullSecretName, selectedRegistryId]);
+
+  const handleSyncRegistrySecret = async (silentOnSkip = false): Promise<boolean> => {
+    const secret = imagePullSecretName.trim();
+    const ns = namespace.trim() || 'default';
+    if (!secret) {
+      if (!silentOnSkip) {
+        setSecretSyncStatus({ ok: false, message: 'Select or enter an ImagePullSecret name first.' });
+      }
+      return false;
+    }
+    if (!targetClusterId) {
+      if (!silentOnSkip) {
+        setSecretSyncStatus({ ok: false, message: 'Select a target cluster to configure the secret.' });
+      }
+      return false;
+    }
+    setSyncingSecret(true);
+    setSecretSyncStatus(null);
+    try {
+      const res: any = await (cdApi as any).syncRegistrySecret({
+        clusterId: targetClusterId,
+        namespace: ns,
+        secretName: secret,
+        ...(selectedRegistryId ? { registryId: selectedRegistryId } : {}),
+      });
+      const action = res?.action || (res?.created ? 'Created' : 'Synced');
+      const nsNote = res?.namespaceCreated || res?.namespace_created ? ' (namespace created)' : '';
+      const msg = res?.message || `${action} ${secret} in namespace ${ns}${nsNote}.`;
+      setSecretSyncStatus({ ok: true, message: msg });
+      if (!silentOnSkip) {
+        addToast({
+          type: 'success',
+          title: 'Registry Credentials Synced',
+          description: msg,
+        });
+      }
+      return true;
+    } catch (err: any) {
+      const msg = err?.message || `Failed to sync ${secret} into namespace ${ns}.`;
+      setSecretSyncStatus({ ok: false, message: msg });
+      if (!silentOnSkip) {
+        addToast({
+          type: 'error',
+          title: 'Registry Secret Sync Failed',
+          description: msg,
+        });
+      }
+      return false;
+    } finally {
+      setSyncingSecret(false);
+    }
+  };
+
+  const handleDetectEnv = async (isAuto = false) => {
+    if (!repoId) {
+      if (!isAuto) {
+        setEnvDetectStatus({ kind: 'error', message: 'Select a target Git repository first.' });
+      }
+      return;
+    }
+    const targetPath = basePath.trim() || '';
+    const targetRef = branch.trim() || 'main';
+    setDetectingEnv(true);
+    if (!isAuto) setEnvDetectStatus(null);
+    try {
+      const res: any = await (cdApi as any).detectEnvFile(repoId, targetPath, targetRef);
+      if (!res?.found) {
+        if (!isAuto) {
+          setEnvDetectStatus({
+            kind: 'info',
+            message: `No .env file found in ${targetPath || 'repository root'} (branch: ${targetRef}).`,
+          });
+        }
+        return;
+      }
+      const rawVars = res?.entries || res?.variables || res?.vars || res?.env || {};
+      const pairs: [string, string][] = Array.isArray(rawVars)
+        ? rawVars
+            .filter((item: any) => item && (item.key || item.name))
+            .map((item: any) => [String(item.key || item.name), String(item.value ?? '')])
+        : Object.entries(rawVars).map(([k, v]) => [String(k), String(v ?? '')]);
+
+      if (pairs.length === 0) {
+        if (!isAuto) {
+          setEnvDetectStatus({
+            kind: 'info',
+            message: `Found ${res.path || '.env'}, but no environment variables were parsed.`,
+          });
+        }
+        return;
+      }
+
+      const existingSecretNames = new Set(secretRefs.map((s) => s.name.trim()).filter(Boolean));
+      const existingEnvNames = new Set(envVars.map((e) => e.name.trim()).filter(Boolean));
+      const toAdd: EnvVarItem[] = [];
+      let skipped = 0;
+
+      for (const [key, val] of pairs) {
+        if (!key.trim()) continue;
+        if (existingEnvNames.has(key) || existingSecretNames.has(key)) {
+          skipped += 1;
+          continue;
+        }
+        toAdd.push({
+          name: key,
+          mode: 'value',
+          value: val,
+          configMapName: '',
+          configMapKey: '',
+        });
+      }
+
+      if (toAdd.length > 0) {
+        setEnvVars((prev) => {
+          const seen = new Set([
+            ...prev.map((e) => e.name.trim()).filter(Boolean),
+            ...secretRefs.map((s) => s.name.trim()).filter(Boolean),
+          ]);
+          const uniqueAdd = toAdd.filter((item) => !seen.has(item.name));
+          return [...prev, ...uniqueAdd];
+        });
+      }
+
+      const sensitive: string[] = Array.isArray(res?.sensitiveKeys)
+        ? res.sensitiveKeys
+        : Array.isArray(res?.sensitive_keys)
+          ? res.sensitive_keys
+          : [];
+      const baseMsg = `Detected ${res.path || '.env'}: added ${toAdd.length} variable(s)${skipped > 0 ? `, kept ${skipped} existing` : ''}.`;
+      if (sensitive.length > 0) {
+        setEnvDetectStatus({
+          kind: 'warning',
+          message: `${baseMsg} Sensitive key(s) detected (${sensitive.join(', ')}) — consider moving them to Kubernetes SecretKeyRef.`,
+        });
+      } else {
+        setEnvDetectStatus({ kind: 'info', message: baseMsg });
+      }
+    } catch (err: any) {
+      if (!isAuto) {
+        setEnvDetectStatus({
+          kind: 'error',
+          message: err?.message || 'Failed to detect .env file in repository.',
+        });
+      }
+    } finally {
+      setDetectingEnv(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!repoId) return;
+    const key = `${repoId}|${branch.trim() || 'main'}|${basePath.trim()}`;
+    if (lastAutoDetectKeyRef.current === key) return;
+    const timer = window.setTimeout(() => {
+      lastAutoDetectKeyRef.current = key;
+      void handleDetectEnv(true);
+    }, 600);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId, branch, basePath]);
 
   const buildAffinityPayload = (): Record<string, unknown> | undefined => {
     const cleanName = appName.trim() || 'my-service';
@@ -282,6 +496,134 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
       return JSON.parse(customAffinityJson) as Record<string, unknown>;
     }
     return undefined;
+  };
+
+
+  const parseDotenvText = (content: string): { entries: [string, string][]; sensitiveKeys: string[] } => {
+    const sensitiveRe = /(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|ACCESS_?KEY|CLIENT_?SECRET|DATABASE_?URL|CONNECTION_?STRING)/i;
+    const map = new Map<string, string>();
+    const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+    for (const rawLine of normalized.split('\n')) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const withoutExport = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+      const eqIdx = withoutExport.indexOf('=');
+      if (eqIdx <= 0) continue;
+
+      const key = withoutExport.slice(0, eqIdx).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) continue;
+
+      let val = withoutExport.slice(eqIdx + 1).trim();
+      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+        val = val
+          .slice(1, -1)
+          .replace(/\\n/g, '\n')
+          .replace(/\\r/g, '\r')
+          .replace(/\\t/g, '\t')
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, '\\');
+      } else if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
+        val = val.slice(1, -1);
+      } else {
+        const hashIdx = val.indexOf(' #');
+        if (hashIdx >= 0) {
+          val = val.slice(0, hashIdx).trim();
+        }
+      }
+      map.set(key, val);
+    }
+
+    const entries = Array.from(map.entries());
+    const sensitiveKeys = entries.map(([k]) => k).filter((k) => sensitiveRe.test(k));
+    return { entries, sensitiveKeys };
+  };
+
+  const handleUploadEnvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const { entries, sensitiveKeys } = parseDotenvText(text);
+      if (entries.length === 0) {
+        setEnvDetectStatus({
+          kind: 'info',
+          message: `No valid KEY=VALUE entries found in ${file.name}.`,
+        });
+        return;
+      }
+
+      const secretNames = new Set(secretRefs.map((s) => s.name.trim()).filter(Boolean));
+      const existingByName = new Map(envVars.map((ev) => [ev.name.trim(), ev]));
+      let added = 0;
+      let updated = 0;
+      let skipped = 0;
+
+      for (const [k] of entries) {
+        const prev = existingByName.get(k);
+        if (secretNames.has(k) || (prev && prev.mode !== 'value')) {
+          skipped += 1;
+        } else if (prev) {
+          updated += 1;
+        } else {
+          added += 1;
+        }
+      }
+
+      setEnvVars((prev) => {
+        const next = prev.map((item) => ({ ...item }));
+        const indexByName = new Map<string, number>();
+        next.forEach((item, idx) => {
+          const n = item.name.trim();
+          if (n) indexByName.set(n, idx);
+        });
+        for (const [k, v] of entries) {
+          if (secretNames.has(k)) continue;
+          const idx = indexByName.get(k);
+          if (idx !== undefined) {
+            if (next[idx].mode === 'value') {
+              next[idx] = { ...next[idx], value: v };
+            }
+          } else {
+            next.push({
+              name: k,
+              mode: 'value',
+              value: v,
+              configMapName: '',
+              configMapKey: '',
+            });
+          }
+        }
+        return next;
+      });
+
+      const parts: string[] = [];
+      if (added > 0) parts.push(`added ${added}`);
+      if (updated > 0) parts.push(`updated ${updated}`);
+      if (skipped > 0) parts.push(`kept ${skipped} secret/ref`);
+      const summary = `Uploaded ${file.name}: ${parts.join(', ') || 'no changes'}.`;
+
+      if (sensitiveKeys.length > 0) {
+        setEnvDetectStatus({
+          kind: 'warning',
+          message: `${summary} Sensitive key(s) detected (${sensitiveKeys.join(', ')}) — consider moving them to Kubernetes SecretKeyRef.`,
+        });
+      } else {
+        setEnvDetectStatus({ kind: 'info', message: summary });
+      }
+      addToast({
+        type: 'success',
+        title: '.env Imported into Manifest',
+        description: summary,
+      });
+    } catch (err: any) {
+      setEnvDetectStatus({
+        kind: 'error',
+        message: err?.message || `Failed to read ${file.name}.`,
+      });
+    }
   };
 
   const buildSpecPayload = (): Record<string, unknown> => {
@@ -447,26 +789,71 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
     }
   };
 
-  const handleCommitToGit = async () => {
-    if (!repoId) {
+  const handleOpenCommitModal = () => {
+    if (!repoId || !selectedRepo) {
       setErrorMsg('Select a connected Git repository first.');
       return;
     }
+    setErrorMsg('');
+    setPatModalError('');
+    setPatToken('');
+    setShowPatToken(false);
+    setSavePatToken(!hasStoredRepoToken);
+    const cleanApp = appName.trim() || 'service';
+    setCommitMessageInput(`chore(gitops): publish ${outputFormat} manifests for ${cleanApp}`);
+    setPrTitleInput(`chore(gitops): add ${outputFormat.toUpperCase()} deployment manifests for ${cleanApp}`);
+    setPatModalOpen(true);
+  };
+
+  const handleConfirmCommitWithPat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!repoId || !selectedRepo) {
+      setPatModalError('Select a connected Git repository first.');
+      return;
+    }
+    const cleanPat = patToken.trim();
+    if (!cleanPat && !hasStoredRepoToken) {
+      setPatModalError('Please enter your GitHub Personal Access Token (PAT) with write access to this repository.');
+      return;
+    }
+
     setCommitting(true);
+    setPatModalError('');
     setErrorMsg('');
     try {
       const spec = buildSpecPayload();
       const effectivePath = basePath.trim() || `apps/${appName.trim()}`;
+      const effectiveBranch = branch.trim() || 'HEAD';
       const res = await cdApi.commitManifests({
         repositoryId: repoId,
-        branch: branch.trim() || 'main',
+        branch: effectiveBranch,
         spec,
         outputFormat,
         basePath: effectivePath,
         commitMode,
+        commitMessage: commitMessageInput.trim() || undefined,
+        prTitle: commitMode === 'PullRequest' ? prTitleInput.trim() || undefined : undefined,
+        patToken: cleanPat || undefined,
+        saveToken: Boolean(cleanPat && savePatToken),
       });
       setGeneratedFiles(res.bundle.files || []);
+      setWarnings(res.bundle.warnings || []);
       setCommitResult(res.git);
+      if (imagePullSecretName.trim() && targetClusterId) {
+        const synced = await handleSyncRegistrySecret(true);
+        if (!synced) {
+          addToast({
+            type: 'warning',
+            title: 'Registry Secret Not Synced',
+            description: `Manifests committed, but could not configure ${imagePullSecretName.trim()} in namespace ${namespace.trim() || 'default'}.`,
+          });
+        }
+      }
+      setPatToken('');
+      setPatModalOpen(false);
+      if (cleanPat && savePatToken) {
+        void refreshGitOpsData();
+      }
       addToast({
         type: 'success',
         title: res.git.pr_url ? 'Pull Request Opened' : 'Manifests Committed to Git',
@@ -474,7 +861,7 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
       });
       onCommitted?.({
         repositoryId: repoId,
-        branch: branch.trim() || 'main',
+        branch: res.git.branch || effectiveBranch,
         basePath: effectivePath,
         outputFormat,
         appName: appName.trim(),
@@ -482,7 +869,8 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
         prUrl: res.git.pr_url,
       });
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to commit manifests to Git repository.');
+      const message = err?.message || 'Failed to commit manifests to Git repository.';
+      setPatModalError(message);
     } finally {
       setCommitting(false);
     }
@@ -620,8 +1008,14 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
                       : '__custom__'
                   }
                   onChange={(e) => {
-                    if (e.target.value !== '__custom__') {
-                      setImagePullSecretName(e.target.value);
+                    const val = e.target.value;
+                    if (val !== '__custom__') {
+                      setImagePullSecretName(val);
+                      const matched = gitops.containerRegistries.find((r) => r.imagePullSecretName === val);
+                      setSelectedRegistryId(matched?.id || '');
+                      setSecretSyncStatus(null);
+                    } else {
+                      setSelectedRegistryId('');
                     }
                   }}
                   className="w-1/2 rounded border border-[#CBD5E1] bg-[#F4F7FA] px-2 py-1.5 text-xs text-[#0C3346]"
@@ -643,6 +1037,47 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
                 className="flex-1 rounded border border-[#CBD5E1] bg-[#F4F7FA] px-2 py-1.5 text-xs font-mono text-[#0C3346]"
               />
             </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <select
+                value={targetClusterId}
+                onChange={(e) => {
+                  setTargetClusterId(e.target.value);
+                  setSecretSyncStatus(null);
+                }}
+                aria-label="Target cluster for registry secret"
+                className="flex-1 min-w-[140px] rounded border border-[#CBD5E1] bg-[#F4F7FA] px-2 py-1 text-[11px] text-[#0C3346]"
+              >
+                {gitops.clusters.length === 0 && <option value="">No cluster connected</option>}
+                {gitops.clusters.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    Cluster: {c.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => void handleSyncRegistrySecret(false)}
+                disabled={syncingSecret || !imagePullSecretName.trim() || !targetClusterId}
+                className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-[#EBF2F7] hover:bg-[#DCE7F0] px-2 py-1 text-[11px] font-medium text-[#0C3346] cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {syncingSecret ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+                <span>Sync to Namespace</span>
+              </button>
+            </div>
+            {secretSyncStatus && (
+              <div
+                className={`mt-1 text-[11px] flex items-center gap-1 ${
+                  secretSyncStatus.ok ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              >
+                {secretSyncStatus.ok ? (
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                )}
+                <span>{secretSyncStatus.message}</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1029,7 +1464,33 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-[#0C3346]">Environment Variables (env)</span>
-                <button
+                <div className="flex items-center gap-2.5">
+                  <input
+                    ref={envFileInputRef}
+                    type="file"
+                    accept=".env,.env.*,text/plain"
+                    onChange={(e) => void handleUploadEnvFile(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => envFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#134760] hover:underline cursor-pointer"
+                    title="Upload a local .env file to populate manifest env variables"
+                  >
+                    <Upload className="w-3 h-3" />
+                    <span>Upload .env</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDetectEnv(false)}
+                    disabled={detectingEnv || !repoId}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#134760] hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    {detectingEnv ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+                    <span>Detect .env</span>
+                  </button>
+                  <button
                   type="button"
                   onClick={() =>
                     setEnvVars((p) => [
@@ -1042,6 +1503,25 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
                   <Plus className="w-3 h-3" /> Add Env Var
                 </button>
               </div>
+              </div>
+              {envDetectStatus && (
+                <div
+                  className={`rounded border px-2 py-1.5 text-[11px] flex items-start gap-1.5 ${
+                    envDetectStatus.kind === 'warning'
+                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                      : envDetectStatus.kind === 'error'
+                        ? 'border-rose-200 bg-rose-50 text-rose-700'
+                        : 'border-[#CBD5E1] bg-[#EBF2F7] text-[#0C3346]'
+                  }`}
+                >
+                  {envDetectStatus.kind === 'warning' || envDetectStatus.kind === 'error' ? (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-700" />
+                  )}
+                  <span>{envDetectStatus.message}</span>
+                </div>
+              )}
               {envVars.map((ev, i) => (
                 <div key={i} className="grid grid-cols-12 gap-1 items-center">
                   <input
@@ -1462,7 +1942,7 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => void handleCommitToGit()}
+              onClick={handleOpenCommitModal}
               disabled={committing || !repoId}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
             >
@@ -1473,12 +1953,20 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
 
           {commitResult && (
             <div className="inline-flex items-center gap-1.5 text-xs text-emerald-700">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>
-                {commitResult.pr_url
-                  ? `PR created: ${commitResult.pr_url}`
-                  : `Committed (${commitResult.commit_sha?.slice(0, 7) || 'ok'})`}
-              </span>
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              {commitResult.pr_url ? (
+                <a
+                  href={commitResult.pr_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-medium underline hover:text-emerald-800"
+                >
+                  <span>PR opened: {commitResult.pr_url}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              ) : (
+                <span>Committed ({commitResult.commit_sha?.slice(0, 7) || 'ok'})</span>
+              )}
             </div>
           )}
         </div>
@@ -1514,6 +2002,159 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
           </div>
         )}
       </div>
+
+      {patModalOpen && selectedRepo && (
+        <div className="fixed inset-0 z-[70] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-xl border border-[#CBD5E1] bg-white shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#E2E8F0] flex items-center justify-between bg-[#F8FAFC]">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#0C3346]" />
+                <h3 className="text-sm font-semibold text-[#0C3346]">
+                  {commitMode === 'PullRequest' ? 'Authenticate & Open Pull Request' : 'Authenticate & Commit Manifests'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!committing) setPatModalOpen(false);
+                }}
+                className="p-1 text-[#64748B] hover:text-[#0C3346] cursor-pointer"
+                aria-label="Close PAT dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleConfirmCommitWithPat(e)} className="p-5 space-y-4">
+              <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#0C3346]">
+                    <FolderGit2 className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>{selectedRepo.name}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[#475569]">
+                    <GitBranch className="w-3 h-3" />
+                    <span>{branch.trim() || 'HEAD'}</span>
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-[#64748B] break-all">{selectedRepo.url}</div>
+                <div className="text-[11px] text-[#475569]">
+                  Path: <span className="font-mono text-[#0C3346]">{basePath.trim() || `apps/${appName.trim()}`}</span> · Format:{' '}
+                  <span className="font-semibold uppercase text-[#0C3346]">{outputFormat}</span> · Mode:{' '}
+                  <span className="font-semibold text-[#0C3346]">
+                    {commitMode === 'PullRequest' ? 'Open Pull Request' : 'Direct Commit'}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-[#0C3346]">
+                    GitHub Personal Access Token (PAT) {!hasStoredRepoToken && <span className="text-rose-600">*</span>}
+                  </label>
+                  {hasStoredRepoToken && (
+                    <span className="text-[11px] text-emerald-700 font-medium">
+                      Saved token available from Connect Repo
+                    </span>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPatToken ? 'text' : 'password'}
+                    value={patToken}
+                    onChange={(e) => setPatToken(e.target.value)}
+                    placeholder={
+                      hasStoredRepoToken
+                        ? 'Enter PAT (or leave blank to use saved repository token)'
+                        : 'ghp_xxxxxxxxxxxxxxxxxxxx or github_pat_...'
+                    }
+                    autoFocus
+                    className="w-full rounded-lg border border-[#CBD5E1] bg-white pl-3 pr-9 py-2 text-xs font-mono text-[#0C3346] focus:outline-none focus:border-[#0C3346]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPatToken((s) => !s)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#0C3346] cursor-pointer"
+                    aria-label={showPatToken ? 'Hide token' : 'Show token'}
+                  >
+                    {showPatToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Requires <code className="font-mono text-[#0C3346]">repo</code> scope (classic PAT) or{' '}
+                  <code className="font-mono text-[#0C3346]">Contents: Read &amp; Write</code> +{' '}
+                  <code className="font-mono text-[#0C3346]">Pull requests: Read &amp; Write</code> (fine-grained PAT).
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3">
+                {commitMode === 'PullRequest' && (
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#475569] mb-1">Pull Request Title</label>
+                    <input
+                      type="text"
+                      value={prTitleInput}
+                      onChange={(e) => setPrTitleInput(e.target.value)}
+                      className="w-full rounded border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1.5 text-xs text-[#0C3346]"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="block text-[11px] font-medium text-[#475569] mb-1">Commit Message</label>
+                  <input
+                    type="text"
+                    value={commitMessageInput}
+                    onChange={(e) => setCommitMessageInput(e.target.value)}
+                    className="w-full rounded border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-mono text-[#0C3346]"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={savePatToken}
+                  onChange={(e) => setSavePatToken(e.target.checked)}
+                  className="rounded border-[#CBD5E1]"
+                />
+                <span>Save this PAT as the write credential for "{selectedRepo.name}"</span>
+              </label>
+
+              {patModalError && (
+                <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                  <span>{patModalError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => setPatModalOpen(false)}
+                  disabled={committing}
+                  className="px-3 py-1.5 rounded border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-xs font-medium text-[#475569] cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={committing}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                >
+                  {committing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <GitPullRequest className="w-3.5 h-3.5" />}
+                  <span>
+                    {committing
+                      ? 'Pushing to Git...'
+                      : commitMode === 'PullRequest'
+                      ? 'Push Manifest & Open PR'
+                      : 'Push Manifest to Repo'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -32,6 +32,7 @@ export interface GitOpsRepository {
   lastCheckMessage?: string;
   credentialRefId?: string;
   credentialLabel?: string;
+  credentialStatus?: 'Configured' | 'Public' | string;
   maskedSecretPreview?: string;
   githubAppMeta?: {
     appId: string;

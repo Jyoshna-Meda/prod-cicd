@@ -149,6 +149,8 @@ class CDManifestCommitRequest(BaseModel):
     commitMode: str = Field(default="DirectCommit", pattern=r"^(DirectCommit|PullRequest)$")
     commitMessage: Optional[str] = None
     prTitle: Optional[str] = None
+    patToken: Optional[str] = None
+    saveToken: bool = False
 
 
 class CDTemplateUpsert(BaseModel):

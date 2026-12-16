@@ -1017,6 +1017,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                           namespace: namespace || 'default',
                         }}
                         defaultRepoId={singleRepoId}
+                        defaultClusterId={selectedClusterId}
                         defaultBranch={revision || 'HEAD'}
                         defaultBasePath={pathOrChart || `apps/${appName || 'my-app'}`}
                         onCommitted={(res) => {
@@ -1041,6 +1042,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                       namespace: namespace || 'default',
                     }}
                     defaultRepoId={singleRepoId}
+                    defaultClusterId={selectedClusterId}
                     defaultBranch={revision || 'HEAD'}
                     defaultBasePath={pathOrChart}
                     onCommitted={(res) => {

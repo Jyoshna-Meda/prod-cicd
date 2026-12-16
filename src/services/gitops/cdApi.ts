@@ -98,6 +98,35 @@ export const cdApi = {
   ): Promise<{ path: string; ref: string; content: string; sha?: string }> {
     return apiRequest(`/api/cd/repositories/${repoId}/file${buildQuery({ path, ref })}`);
   },
+  detectEnvFile(
+    repoId: string,
+    path = '',
+    ref = 'main'
+  ): Promise<{
+    found: boolean;
+    path: string;
+    ref: string;
+    variables: { key: string; value: string; isSensitive: boolean }[];
+  }> {
+    return apiRequest(`/api/cd/repositories/${repoId}/detect-env${buildQuery({ path, ref })}`);
+  },
+  syncRegistrySecret(payload: {
+    clusterId: string;
+    namespace: string;
+    secretName: string;
+    registryId?: string;
+  }): Promise<{
+    ok: boolean;
+    action: 'created' | 'updated';
+    namespace: string;
+    secretName: string;
+    registryHost: string;
+  }> {
+    return apiRequest('/api/cd/registries/sync-secret', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
   deleteRepository(repoId: string, force = false): Promise<{ status: string; id: string }> {
     return apiRequest(`/api/cd/repositories/${repoId}${buildQuery({ force })}`, {
       method: 'DELETE',
@@ -441,9 +470,19 @@ export const cdApi = {
     commitMode: 'DirectCommit' | 'PullRequest';
     commitMessage?: string;
     prTitle?: string;
+    patToken?: string;
+    saveToken?: boolean;
   }): Promise<{
-    bundle: { outputFormat: string; files: { path: string; content: string }[] };
-    git: { mode: string; commit_sha?: string; pr_url?: string; branch?: string };
+    bundle: { outputFormat: string; files: { path: string; content: string }[]; warnings?: string[] };
+    git: {
+      mode: string;
+      commit_sha?: string;
+      pr_url?: string;
+      pr_number?: number;
+      branch?: string;
+      base_branch?: string;
+      files?: string[];
+    };
   }> {
     return apiRequest('/api/cd/manifests/commit', {
       method: 'POST',
